@@ -1,0 +1,691 @@
+import { after, before, describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+
+import { InMemoryLedger } from "./ledger.js";
+import { createMockUpstream } from "./mock-upstream.js";
+import { createGuardServer } from "./server.js";
+import type { AuditEntry, PaymentRequest, PolicyDecision, PolicyRule } from "./types.js";
+
+const DEFAULT_RULES: PolicyRule[] = [
+  { id: "allow-acme-cloud", type: "merchant", mode: "allowlist", merchantIds: ["acme"], categories: ["cloud"] },
+  { id: "block-sketchy-shop", type: "merchant", mode: "blocklist", merchantIds: ["sketchy-shop"] },
+  { id: "max-per-transaction", type: "spending_limit", maxPerTransaction: { amount: 2500, currency: "USD" } },
+  { id: "max-per-day", type: "spending_limit", maxPerWindow: { limit: { amount: 5000, currency: "USD" }, window: "day" } },
+];
+
+// --- Harness ----------------------------------------------------------------
+
+function listen(server: Server): Promise<string> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      const address = server.address() as AddressInfo;
+      resolve(`http://127.0.0.1:${address.port}`);
+    });
+  });
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.close((err) => (err ? reject(err) : resolve()));
+  });
+}
+
+interface Harness {
+  guardUrl: string;
+  upstreamUrl: string;
+  ledger: InMemoryLedger;
+  close: () => Promise<void>;
+}
+
+async function startHarness(
+  options: { rules?: PolicyRule[]; upstreamUrl?: string } = {},
+): Promise<Harness> {
+  const upstream = createMockUpstream();
+  const mockUrl = await listen(upstream);
+  const ledger = new InMemoryLedger();
+  const guard = createGuardServer({
+    rules: options.rules ?? DEFAULT_RULES,
+    ledger,
+    upstreamUrl: options.upstreamUrl ?? mockUrl,
+  });
+  const guardUrl = await listen(guard);
+  return {
+    guardUrl,
+    upstreamUrl: mockUrl,
+    ledger,
+    close: async () => {
+      guard.closeAllConnections();
+      upstream.closeAllConnections();
+      await Promise.all([closeServer(guard), closeServer(upstream)]);
+    },
+  };
+}
+
+// --- Request helpers --------------------------------------------------------
+
+interface PayBody {
+  decision?: PolicyDecision;
+  auditId?: string;
+  upstream?: {
+    charged?: boolean;
+    receiptId?: string;
+    amount?: { amount: number; currency: string };
+    merchant?: { id: string; name: string; category?: string };
+    error?: string;
+  };
+  replayed?: boolean;
+  error?: string;
+  message?: string;
+}
+
+function postPay(url: string, body: unknown): Promise<Response> {
+  return fetch(`${url}/pay`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+}
+
+async function readJson<T>(res: Response): Promise<T> {
+  return (await res.json()) as T;
+}
+
+function makePayment(overrides: Partial<PaymentRequest> = {}): PaymentRequest {
+  return {
+    id: "req_1",
+    agentId: "agent_1",
+    merchant: { id: "acme", name: "Acme Cloud", category: "cloud" },
+    amount: { amount: 1000, currency: "USD" },
+    createdAt: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// POST /pay
+// ---------------------------------------------------------------------------
+
+describe("POST /pay", () => {
+  test("allows a valid payment, charges upstream, and stores the receipt in the audit entry", async () => {
+    const h = await startHarness();
+    try {
+      const res = await postPay(h.guardUrl, makePayment());
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("x-idempotent-replay"), null);
+      const body = await readJson<PayBody>(res);
+      assert.equal(body.decision?.outcome, "allowed");
+      assert.equal(body.decision?.code, "ALLOWED");
+      assert.equal(body.decision?.ruleId, null);
+      assert.equal(typeof body.auditId, "string");
+      assert.equal(body.upstream?.charged, true);
+      assert.match(body.upstream?.receiptId ?? "", /^rcpt_/);
+      assert.equal(body.replayed, undefined);
+
+      const entries = await h.ledger.list();
+      assert.equal(entries.length, 1);
+      const entry = entries[0];
+      assert.ok(entry !== undefined);
+      assert.equal(entry.id, body.auditId);
+      assert.equal(entry.outcome, "allowed");
+      assert.equal(entry.upstreamOk, true);
+      assert.deepEqual(entry.upstream, body.upstream);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("blocks over the per-transaction limit with 403 and stores no upstream response", async () => {
+    const h = await startHarness();
+    try {
+      const res = await postPay(h.guardUrl, makePayment({ amount: { amount: 3000, currency: "USD" } }));
+      assert.equal(res.status, 403);
+      const body = await readJson<PayBody>(res);
+      assert.equal(body.decision?.outcome, "blocked");
+      assert.equal(body.decision?.code, "EXCEEDS_TRANSACTION_LIMIT");
+      assert.equal(body.decision?.ruleId, "max-per-transaction");
+      assert.equal(body.upstream, undefined);
+      assert.equal(typeof body.auditId, "string");
+
+      const entries = await h.ledger.list();
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0]?.outcome, "blocked");
+      assert.equal(entries[0]?.upstream, undefined);
+      assert.equal(entries[0]?.id, body.auditId);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("blocks a blocklisted merchant", async () => {
+    const h = await startHarness();
+    try {
+      const res = await postPay(
+        h.guardUrl,
+        makePayment({ merchant: { id: "sketchy-shop", name: "Sketchy Shop" } }),
+      );
+      assert.equal(res.status, 403);
+      const body = await readJson<PayBody>(res);
+      assert.equal(body.decision?.code, "MERCHANT_BLOCKED");
+      assert.equal(body.decision?.ruleId, "block-sketchy-shop");
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("blocks a merchant not on the allowlist", async () => {
+    const h = await startHarness();
+    try {
+      const res = await postPay(
+        h.guardUrl,
+        makePayment({ merchant: { id: "other", name: "Other Shop" } }),
+      );
+      assert.equal(res.status, 403);
+      assert.equal((await readJson<PayBody>(res)).decision?.code, "MERCHANT_NOT_ALLOWED");
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("returns 403 INVALID_AMOUNT for non-positive and fractional amounts", async () => {
+    const h = await startHarness();
+    try {
+      for (const amount of [0, -50, 12.5]) {
+        const res = await postPay(h.guardUrl, makePayment({ amount: { amount, currency: "USD" } }));
+        assert.equal(res.status, 403, `amount ${amount}`);
+        const body = await readJson<PayBody>(res);
+        assert.equal(body.decision?.code, "INVALID_AMOUNT", `amount ${amount}`);
+        assert.equal(body.decision?.ruleId, null);
+      }
+      assert.equal((await h.ledger.list()).length, 3);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("enforces the per-transaction limit at the exact boundary", async () => {
+    const h = await startHarness();
+    try {
+      const atLimit = await postPay(h.guardUrl, makePayment({ amount: { amount: 2500, currency: "USD" } }));
+      assert.equal(atLimit.status, 200);
+      const overLimit = await postPay(h.guardUrl, makePayment({ amount: { amount: 2501, currency: "USD" } }));
+      assert.equal(overLimit.status, 403);
+      assert.equal((await readJson<PayBody>(overLimit)).decision?.code, "EXCEEDS_TRANSACTION_LIMIT");
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("enforces the rolling day window across multiple payments", async () => {
+    const h = await startHarness();
+    try {
+      const pay = (id: string, amount: number) =>
+        postPay(h.guardUrl, makePayment({ id, amount: { amount, currency: "USD" } }));
+
+      assert.equal((await pay("w1", 1000)).status, 200); // 1000 spent
+      assert.equal((await pay("w2", 2000)).status, 200); // 3000 spent
+
+      const over = await pay("w3", 2100); // 5100 > 5000
+      assert.equal(over.status, 403);
+      const overBody = await readJson<PayBody>(over);
+      assert.equal(overBody.decision?.code, "EXCEEDS_WINDOW_LIMIT");
+      assert.equal(overBody.decision?.ruleId, "max-per-day");
+
+      assert.equal((await pay("w4", 2000)).status, 200); // 5000 exactly -> allowed
+
+      const after = await pay("w5", 1); // 5001 > 5000
+      assert.equal(after.status, 403);
+      assert.equal((await readJson<PayBody>(after)).decision?.code, "EXCEEDS_WINDOW_LIMIT");
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("does not count blocked attempts toward the window and scopes windows per agent", async () => {
+    const h = await startHarness();
+    try {
+      const pay = (body: PaymentRequest) => postPay(h.guardUrl, body);
+
+      // Blocked (over per-tx) — must not consume window budget.
+      assert.equal((await pay(makePayment({ id: "b1", amount: { amount: 3000, currency: "USD" } }))).status, 403);
+
+      // Two allowed 2500 payments fill the day exactly — only possible if b1 was not counted.
+      assert.equal((await pay(makePayment({ id: "a1", amount: { amount: 2500, currency: "USD" } }))).status, 200);
+      assert.equal((await pay(makePayment({ id: "a2", amount: { amount: 2500, currency: "USD" } }))).status, 200);
+
+      // Different agent has its own budget.
+      const otherAgent = await pay(
+        makePayment({ id: "a3", agentId: "agent_2", amount: { amount: 2500, currency: "USD" } }),
+      );
+      assert.equal(otherAgent.status, 200);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("replays an allowed idempotent request with 200 and the original receipt", async () => {
+    const h = await startHarness();
+    try {
+      const payment = makePayment({ id: "req_idem", idempotencyKey: "key-1" });
+
+      const firstRes = await postPay(h.guardUrl, payment);
+      assert.equal(firstRes.status, 200);
+      const first = await readJson<PayBody>(firstRes);
+
+      const replayRes = await postPay(h.guardUrl, payment);
+      assert.equal(replayRes.status, 200);
+      assert.equal(replayRes.headers.get("x-idempotent-replay"), "true");
+      const replay = await readJson<PayBody>(replayRes);
+
+      assert.equal(replay.replayed, true);
+      assert.equal(replay.auditId, first.auditId);
+      assert.deepEqual(replay.decision, first.decision);
+      assert.deepEqual(replay.upstream, first.upstream);
+      assert.deepEqual(Object.keys(replay).sort(), ["auditId", "decision", "replayed", "upstream"]);
+
+      // Only one charge happened.
+      const entries = await h.ledger.list();
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0]?.id, first.auditId);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("replays a blocked idempotent request with 403 and the original decision", async () => {
+    const h = await startHarness();
+    try {
+      const payment = makePayment({
+        id: "req_blocked",
+        amount: { amount: 3000, currency: "USD" },
+        idempotencyKey: "key-blocked",
+      });
+
+      const firstRes = await postPay(h.guardUrl, payment);
+      assert.equal(firstRes.status, 403);
+      const first = await readJson<PayBody>(firstRes);
+
+      const replayRes = await postPay(h.guardUrl, payment);
+      assert.equal(replayRes.status, 403);
+      assert.equal(replayRes.headers.get("x-idempotent-replay"), "true");
+      const replay = await readJson<PayBody>(replayRes);
+
+      assert.equal(replay.replayed, true);
+      assert.equal(replay.auditId, first.auditId);
+      assert.deepEqual(replay.decision, first.decision);
+      assert.equal(replay.decision?.code, "EXCEEDS_TRANSACTION_LIMIT");
+      assert.equal(replay.upstream, undefined);
+      assert.deepEqual(Object.keys(replay).sort(), ["auditId", "decision", "replayed"]);
+
+      assert.equal((await h.ledger.list()).length, 1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("deduplicates concurrent in-flight requests with the same idempotency key", async () => {
+    const h = await startHarness();
+    try {
+      const payment = makePayment({ id: "req_race", idempotencyKey: "race-key" });
+      const [resA, resB] = await Promise.all([
+        postPay(h.guardUrl, payment),
+        postPay(h.guardUrl, payment),
+      ]);
+
+      assert.equal(resA.status, 200);
+      assert.equal(resB.status, 200);
+      const bodyA = await readJson<PayBody>(resA);
+      const bodyB = await readJson<PayBody>(resB);
+
+      const replayFlags = [
+        resA.headers.get("x-idempotent-replay") === "true",
+        resB.headers.get("x-idempotent-replay") === "true",
+      ];
+      assert.equal(replayFlags.filter(Boolean).length, 1, "exactly one response should be a replay");
+      assert.equal(bodyA.auditId, bodyB.auditId);
+      assert.equal(bodyA.upstream?.receiptId, bodyB.upstream?.receiptId);
+      assert.ok(typeof bodyA.upstream?.receiptId === "string");
+
+      // Exactly one audit entry => exactly one upstream charge.
+      const entries = await h.ledger.list();
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0]?.id, bodyA.auditId);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("scopes idempotency keys per agent", async () => {
+    const h = await startHarness();
+    try {
+      const resA = await postPay(h.guardUrl, makePayment({ id: "req_a", agentId: "agent_1", idempotencyKey: "shared" }));
+      const resB = await postPay(h.guardUrl, makePayment({ id: "req_b", agentId: "agent_2", idempotencyKey: "shared" }));
+
+      assert.equal(resA.status, 200);
+      assert.equal(resB.status, 200);
+      assert.equal(resA.headers.get("x-idempotent-replay"), null);
+      assert.equal(resB.headers.get("x-idempotent-replay"), null);
+
+      const bodyA = await readJson<PayBody>(resA);
+      const bodyB = await readJson<PayBody>(resB);
+      assert.notEqual(bodyA.auditId, bodyB.auditId);
+      assert.equal((await h.ledger.list()).length, 2);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("returns 400 INVALID_JSON for a malformed body", async () => {
+    const h = await startHarness();
+    try {
+      const res = await postPay(h.guardUrl, "{not json");
+      assert.equal(res.status, 400);
+      const body = await readJson<PayBody>(res);
+      assert.equal(body.error, "INVALID_JSON");
+      assert.equal((await h.ledger.list()).length, 0);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("returns 400 INVALID_REQUEST for missing or mistyped fields", async () => {
+    const h = await startHarness();
+    try {
+      const valid = makePayment() as unknown as Record<string, unknown>;
+      const cases: unknown[] = [
+        { ...valid, id: undefined },
+        { ...valid, agentId: 42 },
+        { ...valid, merchant: undefined },
+        { ...valid, merchant: { id: "acme" } },
+        { ...valid, amount: { amount: "1000", currency: "USD" } },
+        { ...valid, amount: { amount: 1000 } },
+        [],
+      ];
+      for (const bad of cases) {
+        const res = await postPay(h.guardUrl, bad);
+        assert.equal(res.status, 400, JSON.stringify(bad).slice(0, 80));
+        assert.equal((await readJson<PayBody>(res)).error, "INVALID_REQUEST");
+      }
+      assert.equal((await h.ledger.list()).length, 0);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("returns 413 PAYLOAD_TOO_LARGE when the body exceeds 1 MB", async () => {
+    const h = await startHarness();
+    try {
+      const huge = makePayment({ id: "req_big", description: "x".repeat(1_100_000) });
+      const res = await postPay(h.guardUrl, huge);
+      assert.equal(res.status, 413);
+      assert.equal((await readJson<PayBody>(res)).error, "PAYLOAD_TOO_LARGE");
+      assert.equal((await h.ledger.list()).length, 0);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("returns 502 when upstream is unreachable and still records the allowed decision", async () => {
+    // Port 1 on loopback is not listening -> connection refused.
+    const h = await startHarness({ upstreamUrl: "http://127.0.0.1:1" });
+    try {
+      const res = await postPay(h.guardUrl, makePayment());
+      assert.equal(res.status, 502);
+      const body = await readJson<PayBody>(res);
+      assert.equal(body.error, "UPSTREAM_ERROR");
+      assert.equal(body.decision?.outcome, "allowed");
+      assert.ok(typeof body.auditId === "string");
+      assert.ok(typeof body.upstream?.error === "string");
+
+      const entries = await h.ledger.list();
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0]?.outcome, "allowed");
+      assert.equal(entries[0]?.upstreamOk, false);
+      assert.deepEqual(entries[0]?.upstream, body.upstream);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("replays an upstream-failed allowed payment as 502 with x-idempotent-replay", async () => {
+    const h = await startHarness({ upstreamUrl: "http://127.0.0.1:1" });
+    try {
+      const payment = makePayment({ id: "req_fail", idempotencyKey: "key-fail" });
+
+      const firstRes = await postPay(h.guardUrl, payment);
+      assert.equal(firstRes.status, 502);
+      assert.equal(firstRes.headers.get("x-idempotent-replay"), null);
+      const first = await readJson<PayBody>(firstRes);
+      assert.equal(first.error, "UPSTREAM_ERROR");
+      assert.equal(first.replayed, undefined);
+
+      const replayRes = await postPay(h.guardUrl, payment);
+      assert.equal(replayRes.status, 502);
+      assert.equal(replayRes.headers.get("x-idempotent-replay"), "true");
+      const replay = await readJson<PayBody>(replayRes);
+      assert.equal(replay.replayed, true);
+      assert.equal(replay.error, "UPSTREAM_ERROR");
+      assert.equal(replay.auditId, first.auditId);
+      assert.deepEqual(replay.decision, first.decision);
+      assert.deepEqual(replay.upstream, first.upstream);
+      assert.deepEqual(Object.keys(replay).sort(), ["auditId", "decision", "error", "replayed", "upstream"]);
+
+      // Still a single entry — no re-charge was attempted.
+      const entries = await h.ledger.list();
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0]?.upstreamOk, false);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("a failed upstream charge does not consume the rolling day window", async () => {
+    // Upstream that fails the first /charge (500) and succeeds afterwards.
+    let failNext = true;
+    let chargesServed = 0;
+    const flakyUpstream = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        if (failNext) {
+          failNext = false;
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "TEMPORARY_FAILURE" }));
+          return;
+        }
+        const receiptId = `rcpt_${chargesServed}`;
+        chargesServed += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ charged: true, receiptId }));
+      });
+    });
+    const flakyUrl = await listen(flakyUpstream);
+    const h = await startHarness({ upstreamUrl: flakyUrl });
+    try {
+      const pay = (id: string, amount: number, key?: string) =>
+        postPay(
+          h.guardUrl,
+          makePayment({
+            id,
+            amount: { amount, currency: "USD" },
+            ...(key !== undefined ? { idempotencyKey: key } : {}),
+          }),
+        );
+
+      // Allowed by policy, but upstream fails -> 502, upstreamOk: false.
+      const failed = await pay("f1", 2500, "fail-key");
+      assert.equal(failed.status, 502);
+      const failedBody = await readJson<PayBody>(failed);
+      assert.equal(failedBody.decision?.outcome, "allowed");
+      assert.equal(failedBody.error, "UPSTREAM_ERROR");
+
+      // If the failed $25 charge had consumed budget, the next $25 would be
+      // blocked (7500 > 5000). It must be allowed.
+      assert.equal((await pay("s1", 2500)).status, 200);
+      assert.equal((await pay("s2", 2500)).status, 200);
+
+      // Window is now exactly full at $50; one more minor unit is blocked.
+      const over = await pay("s3", 1);
+      assert.equal(over.status, 403);
+      assert.equal((await readJson<PayBody>(over)).decision?.code, "EXCEEDS_WINDOW_LIMIT");
+
+      const entries = await h.ledger.list();
+      const byRequest = new Map(entries.map((e) => [e.requestId, e]));
+      assert.equal(byRequest.get("f1")?.outcome, "allowed");
+      assert.equal(byRequest.get("f1")?.upstreamOk, false);
+      assert.equal(byRequest.get("s1")?.upstreamOk, true);
+      assert.equal(byRequest.get("s2")?.upstreamOk, true);
+      assert.equal(byRequest.get("s3")?.upstreamOk, undefined);
+    } finally {
+      await h.close();
+      flakyUpstream.closeAllConnections();
+      await closeServer(flakyUpstream);
+    }
+  });
+
+  test("returns 502 when upstream responds with an error status", async () => {
+    const brokenUpstream = createServer((_req, res) => {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "UPSTREAM_DOWN" }));
+    });
+    const brokenUrl = await listen(brokenUpstream);
+    const h = await startHarness({ upstreamUrl: brokenUrl });
+    try {
+      const res = await postPay(h.guardUrl, makePayment());
+      assert.equal(res.status, 502);
+      const body = await readJson<PayBody>(res);
+      assert.equal(body.error, "UPSTREAM_ERROR");
+      assert.equal(body.decision?.outcome, "allowed");
+      assert.deepEqual(body.upstream, { error: "UPSTREAM_DOWN" });
+      const entries = await h.ledger.list();
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0]?.upstreamOk, false);
+    } finally {
+      await h.close();
+      brokenUpstream.closeAllConnections();
+      await closeServer(brokenUpstream);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// GET /audit
+// ---------------------------------------------------------------------------
+
+describe("GET /audit", () => {
+  let h!: Harness;
+
+  before(async () => {
+    h = await startHarness();
+    await postPay(h.guardUrl, makePayment({ id: "req_allowed_1", agentId: "agent_1" }));
+    await postPay(
+      h.guardUrl,
+      makePayment({
+        id: "req_blocked_1",
+        agentId: "agent_1",
+        merchant: { id: "sketchy-shop", name: "Sketchy Shop" },
+      }),
+    );
+    await postPay(h.guardUrl, makePayment({ id: "req_allowed_2", agentId: "agent_2" }));
+  });
+
+  after(async () => {
+    await h.close();
+  });
+
+  async function getAudit(query = ""): Promise<Response> {
+    return fetch(`${h.guardUrl}/audit${query}`);
+  }
+
+  test("returns all entries newest first", async () => {
+    const res = await getAudit();
+    assert.equal(res.status, 200);
+    const entries = await readJson<AuditEntry[]>(res);
+    assert.equal(entries.length, 3);
+    assert.deepEqual(
+      entries.map((e) => e.requestId),
+      ["req_allowed_2", "req_blocked_1", "req_allowed_1"],
+    );
+  });
+
+  test("filters by agentId", async () => {
+    const entries = await readJson<AuditEntry[]>(await getAudit("?agentId=agent_1"));
+    assert.equal(entries.length, 2);
+    assert.ok(entries.every((e) => e.agentId === "agent_1"));
+    assert.deepEqual(
+      entries.map((e) => e.requestId),
+      ["req_blocked_1", "req_allowed_1"],
+    );
+  });
+
+  test("filters by merchantId", async () => {
+    const entries = await readJson<AuditEntry[]>(await getAudit("?merchantId=acme"));
+    assert.equal(entries.length, 2);
+    assert.ok(entries.every((e) => e.merchantId === "acme"));
+  });
+
+  test("filters by outcome", async () => {
+    const entries = await readJson<AuditEntry[]>(await getAudit("?outcome=blocked"));
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0]?.requestId, "req_blocked_1");
+    assert.equal(entries[0]?.code, "MERCHANT_BLOCKED");
+  });
+
+  test("combines filters with AND", async () => {
+    const entries = await readJson<AuditEntry[]>(
+      await getAudit("?agentId=agent_1&outcome=allowed"),
+    );
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0]?.requestId, "req_allowed_1");
+  });
+
+  test("honors limit and returns newest first", async () => {
+    const entries = await readJson<AuditEntry[]>(await getAudit("?limit=1"));
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0]?.requestId, "req_allowed_2");
+  });
+
+  test("returns 400 for an invalid outcome", async () => {
+    const res = await getAudit("?outcome=maybe");
+    assert.equal(res.status, 400);
+    assert.equal((await readJson<PayBody>(res)).error, "INVALID_QUERY");
+  });
+
+  test("returns 400 for an invalid limit", async () => {
+    for (const bad of ["0", "-1", "abc", "1.5"]) {
+      const res = await getAudit(`?limit=${bad}`);
+      assert.equal(res.status, 400, `limit=${bad}`);
+      assert.equal((await readJson<PayBody>(res)).error, "INVALID_QUERY");
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// GET /health and routing
+// ---------------------------------------------------------------------------
+
+describe("GET /health", () => {
+  test("returns { ok: true }", async () => {
+    const h = await startHarness();
+    try {
+      const res = await fetch(`${h.guardUrl}/health`);
+      assert.equal(res.status, 200);
+      assert.deepEqual(await readJson<{ ok: boolean }>(res), { ok: true });
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("unknown routes return 404", async () => {
+    const h = await startHarness();
+    try {
+      const res = await fetch(`${h.guardUrl}/nope`);
+      assert.equal(res.status, 404);
+      assert.equal((await readJson<PayBody>(res)).error, "NOT_FOUND");
+    } finally {
+      await h.close();
+    }
+  });
+});

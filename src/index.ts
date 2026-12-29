@@ -1,0 +1,95 @@
+/**
+ * agentpay-guard local dev entry point (`npm start`).
+ *
+ * Boots:
+ *   - mock paid upstream on :4021  (POST /charge, GET /data -> 402)
+ *   - agentpay-guard proxy on :4020 (POST /pay, GET /audit, GET /health)
+ */
+import type { Server } from "node:http";
+import { InMemoryLedger } from "./ledger.js";
+import { createMockUpstream } from "./mock-upstream.js";
+import { createGuardServer } from "./server.js";
+import type { PolicyRule } from "./types.js";
+
+const UPSTREAM_PORT = 4021;
+const GUARD_PORT = 4020;
+const UPSTREAM_URL = `http://localhost:${UPSTREAM_PORT}`;
+const GUARD_URL = `http://localhost:${GUARD_PORT}`;
+
+/** Default demo ruleset: allow acme/cloud, block sketchy-shop, $25/tx, $50/day. */
+const rules: PolicyRule[] = [
+  {
+    id: "allow-acme-cloud",
+    description: "Only acme and the cloud category are allowed.",
+    type: "merchant",
+    mode: "allowlist",
+    merchantIds: ["acme"],
+    categories: ["cloud"],
+  },
+  {
+    id: "block-sketchy-shop",
+    description: "Sketchy Shop is always blocked (blocklist beats allowlist).",
+    type: "merchant",
+    mode: "blocklist",
+    merchantIds: ["sketchy-shop"],
+  },
+  {
+    id: "max-per-transaction",
+    description: "At most $25.00 per payment.",
+    type: "spending_limit",
+    maxPerTransaction: { amount: 2500, currency: "USD" },
+  },
+  {
+    id: "max-per-day",
+    description: "At most $50.00 per rolling day.",
+    type: "spending_limit",
+    maxPerWindow: { limit: { amount: 5000, currency: "USD" }, window: "day" },
+  },
+];
+
+function listen(server: Server, port: number, label: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, () => {
+      server.off("error", reject);
+      console.log(`[${label}] listening on http://localhost:${port}`);
+      resolve();
+    });
+  });
+}
+
+const allowedCurl = `curl -sS -i -X POST ${GUARD_URL}/pay \\
+  -H 'content-type: application/json' \\
+  -d '{"id":"req_001","agentId":"agent_001","merchant":{"id":"acme","name":"Acme Cloud","category":"cloud"},"amount":{"amount":1000,"currency":"USD"},"description":"GPU compute","idempotencyKey":"order-001"}'`;
+
+const blockedCurl = `curl -sS -i -X POST ${GUARD_URL}/pay \\
+  -H 'content-type: application/json' \\
+  -d '{"id":"req_002","agentId":"agent_001","merchant":{"id":"acme","name":"Acme Cloud","category":"cloud"},"amount":{"amount":3000,"currency":"USD"},"description":"Annual plan ($30.00 > $25.00 limit)","idempotencyKey":"order-002"}'`;
+
+const auditCurl = `curl -sS '${GUARD_URL}/audit?agentId=agent_001&limit=10'`;
+
+function printCurls(): void {
+  console.log("\nReady. Try these:\n");
+  console.log(`# 1. Allowed payment ($10.00 to acme/cloud) -> 200 with 200 receipt`);
+  console.log(allowedCurl);
+  console.log(`\n# 2. Blocked by limit ($30.00 exceeds $25.00 per-transaction cap) -> 403`);
+  console.log(blockedCurl);
+  console.log(`\n# 3. Inspect the audit log for agent_001`);
+  console.log(auditCurl);
+  console.log("\n(Optional: GET /data on the mock upstream returns 402 Payment Required.)");
+}
+
+async function main(): Promise<void> {
+  const upstream = createMockUpstream();
+  const ledger = new InMemoryLedger();
+  const guard = createGuardServer({ rules, ledger, upstreamUrl: UPSTREAM_URL });
+
+  await listen(upstream, UPSTREAM_PORT, "mock-upstream");
+  await listen(guard, GUARD_PORT, "agentpay-guard");
+  printCurls();
+}
+
+main().catch((err: unknown) => {
+  console.error("Failed to start agentpay-guard:", err instanceof Error ? err.message : err);
+  process.exitCode = 1;
+});

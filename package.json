@@ -1,0 +1,22 @@
+{
+  "name": "agentpay-guard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Platform-agnostic middleware proxy enforcing spending limits, merchant rules, and audit logging for autonomous AI agent payments.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "test": "node --import tsx --test src/**/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}

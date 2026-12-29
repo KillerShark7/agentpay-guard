@@ -1,0 +1,109 @@
+# agentpay-guard
+
+`agentpay-guard` is a platform-agnostic payment firewall and audit control plane for autonomous AI agents. It sits between your agent and any paid API (Stripe, x402, or your own billing endpoint), decides every payment against spending limits and merchant rules before anything is charged, and writes an immutable audit entry for every attempt.
+
+```
+  AI Agent
+     │  POST /pay  (PaymentRequest)
+     ▼
+  agentpay-guard (:4020)
+     │  ──▶ Policy Engine  (merchant block/allow lists, spend limits)
+     │  ──▶ Audit Ledger   (immutable entries, idempotency keys)
+     │
+     │  allowed only: POST /charge
+     ▼
+  Upstream paid API (:4021)   (mock: /charge settles, /data returns 402 Payment Required)
+```
+
+```
+  AI Agent  ──▶  agentpay-guard (:4020)  ──▶  Policy Engine & Audit Ledger  ──▶  Upstream (:4021)
+                 ▲  blocked → 403, never forwarded
+```
+
+## Policy precedence
+
+Every `POST /pay` is evaluated by a pure, fail-closed `evaluatePolicy(request, rules, context)`. Rules with `enabled: false` are ignored. Checks run in this order:
+
+1. **`NO_ACTIVE_RULES`** — no enabled rules at all → blocked (never fail open).
+2. **`INVALID_AMOUNT`** — amount must be a positive integer in minor units; `0`, negative, fractional, `NaN`, `Infinity` are blocked.
+3. **Blocklist → `MERCHANT_BLOCKED`** — an enabled `merchant` rule with `mode: "blocklist"` matches (`merchantIds` or `categories`). Blocklist always beats allowlist.
+4. **Allowlist → `MERCHANT_NOT_ALLOWED`** — if at least one enabled allowlist rule exists and the merchant matches none of them.
+5. **Spending limits** (every enabled `spending_limit` rule):
+   - `maxPerTransaction`: `CURRENCY_MISMATCH` if the rule's currency differs from the payment's, `EXCEEDS_TRANSACTION_LIMIT` if `amount > limit`.
+   - `maxPerWindow` (rolling `hour` / `day` / `week` / `month`): `CURRENCY_MISMATCH` if the limit or recorded spend is in another currency, `EXCEEDS_WINDOW_LIMIT` if `recordedSpend + amount > limit`.
+6. **`ALLOWED`** — all checks passed (`ruleId: null`).
+
+Window spend is summed from prior `allowed` audit entries for the same `agentId` and currency. Blocked attempts and entries whose upstream charge failed (`upstreamOk === false`) do not consume budget.
+
+### Idempotency & replay
+
+If a request carries an `idempotencyKey`, a repeat for the same `agentId` + key is never re-charged. The cached audit entry is replayed with header `x-idempotent-replay: true` and body `{ decision, auditId, upstream, replayed: true }`, using the HTTP status of the original result:
+
+| Original result | Replay status | Extra field |
+| --- | --- | --- |
+| blocked | `403` | — |
+| allowed, upstream 2xx | `200` | — |
+| allowed, upstream failed | `502` | `error: "UPSTREAM_ERROR"` |
+
+Concurrent requests with the same key are serialized in-process so only the first reaches upstream.
+
+## Quickstart
+
+Requires Node.js 20+ and npm. No runtime dependencies.
+
+```sh
+npm install
+npm start                     # boots mock upstream :4021 + guard :4020 and prints ready-to-run curls
+npx tsx src/demo-agent.ts     # simulated agent: reads the 402 price, pays, retries, prints the audit table
+npm test                      # unit + integration tests (node:test, ephemeral ports)
+npm run typecheck
+```
+
+`npm start` runs the stack with a demo ruleset:
+
+- allowlist `acme` (merchant id) and the `cloud` category
+- blocklist `sketchy-shop`
+- max `$25.00` per transaction
+- max `$50.00` per rolling day
+
+### HTTP API
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| `POST` | `/pay` | Body: `PaymentRequest` JSON. Returns `200` / `403` / `502` with `{ decision, auditId, … }`. |
+| `GET` | `/audit` | Filters: `?agentId=`, `?merchantId=`, `?outcome=allowed\|blocked`, `?limit=`. Newest first. |
+| `GET` | `/health` | `{ "ok": true }` |
+
+Mock upstream (`:4021`): `POST /charge` → `{ charged: true, receiptId, amount, merchant }`; `GET /data` → `402 Payment Required` with `X-Payment-Required: 500 USD`.
+
+```sh
+curl -sS -i -X POST http://localhost:4020/pay \
+  -H 'content-type: application/json' \
+  -d '{"id":"req_001","agentId":"agent_001","merchant":{"id":"acme","name":"Acme Cloud","category":"cloud"},"amount":{"amount":1000,"currency":"USD"},"idempotencyKey":"order-001"}'
+
+curl -sS 'http://localhost:4020/audit?agentId=agent_001&limit=10'
+```
+
+## Project layout
+
+```
+src/
+  types.ts          shared types: PaymentRequest, PolicyRule, PolicyDecision, AuditEntry
+  policy.ts         evaluatePolicy — pure, fail-closed rule engine
+  ledger.ts         AuditLog interface + InMemoryLedger (idempotency lookup, queries)
+  server.ts         createGuardServer — POST /pay, GET /audit, GET /health
+  mock-upstream.ts  mock paid API (POST /charge, GET /data → 402)
+  index.ts          local entry point (`npm start`)
+  demo-agent.ts     simulated autonomous agent
+  *.test.ts         unit + integration tests (node:test)
+```
+
+## Limitations & roadmap to production
+
+- **In-memory ledger** — `InMemoryLedger` loses all audit data and idempotency keys on restart. The `AuditLog` interface is async and shaped for PostgreSQL: an `audit_entries` table with flat columns (uuid, agent_id, merchant_id, amount, currency, outcome, code, rule_id, upstream_ok, created_at) plus `jsonb` snapshots for `request`, `decision`, and `upstream`, and a unique constraint on `(agent_id, idempotency_key)` to close the multi-process idempotency race that the in-process in-flight gate cannot cover.
+- **Payment rails** — the only upstream adapter is a generic `POST {upstreamUrl}/charge` JSON call. Real Stripe and x402 / Agentic Commerce Protocol adapters (including responding to a `402` automatically when policy allows) are next.
+- **No authentication** — `/pay` and `/audit` are unauthenticated; production needs per-agent API keys or mTLS and per-agent rate limits.
+- **Static rules** — rules are hard-coded in `src/index.ts`; load them from a config file or database with versioning.
+- **Window approximation** — a rolling `month` is treated as 30 days.
+- **Upstream failures** — recorded as `allowed` with `upstreamOk: false` and returned as `502`; there is no automatic retry or reconciliation of uncertain charges.
+- **Observability** — no structured logs, metrics, or tracing yet.
