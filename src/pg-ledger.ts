@@ -183,17 +183,30 @@ export class PgLedger implements AuditLog {
    * Creates the table and its indexes if they do not already exist. Idempotent
    * and safe to call concurrently from multiple processes: `CREATE TABLE IF
    * NOT EXISTS` alone can race on a fresh database (SQLSTATE 23505 on
-   * pg_type_typname_nsp_index), so the DDL runs as a single multi-statement
-   * implicit transaction holding a transaction-scoped advisory lock keyed on
-   * the table name. The lock is released automatically on commit/rollback.
+   * pg_type_typname_nsp_index), so all DDL runs inside a single transaction
+   * on a dedicated pooled client, guarded by the transaction-scoped advisory
+   * lock `pg_advisory_xact_lock(734019283)`. Concurrent callers block on the
+   * lock; once the winner commits, the rest see the table already exists and
+   * their `IF NOT EXISTS` statements are no-ops. The lock is released on
+   * COMMIT or ROLLBACK.
    */
   async init(): Promise<void> {
-    // this.table is validated against /^[a-z_][a-z0-9_]*$/ in the constructor,
-    // so inlining it here is safe. A parameterized query cannot carry
-    // multiple statements, hence the literal.
-    await this.pool.query(
-      `SELECT pg_advisory_xact_lock(hashtext('agentpay_guard_init:${this.table}'));\n${schemaSql(this.table)}`,
-    );
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(734019283)");
+      await client.query(schemaSql(this.table));
+      await client.query("COMMIT");
+    } catch (err) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // Connection is already broken; surface the original error instead.
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   /** Ends the connection pool. */
