@@ -15,6 +15,9 @@ const SKIP: string | false =
 
 const AGENT = "agent_restart";
 
+/** Dedicated table so this file can run in parallel with the other PG suites. */
+const TABLE = "rolling_window_entries";
+
 const RULES: PolicyRule[] = [
   { id: "allow-acme-cloud", type: "merchant", mode: "allowlist", merchantIds: ["acme"], categories: ["cloud"] },
   { id: "max-per-transaction", type: "spending_limit", maxPerTransaction: { amount: 2500, currency: "USD" } },
@@ -122,7 +125,7 @@ interface GuardInstance {
 /** Boots a complete guard process-equivalent: fresh PgLedger pool + fresh HTTP server. */
 async function startGuard(): Promise<GuardInstance> {
   assert.ok(DATABASE_URL !== undefined && DATABASE_URL !== "", "DATABASE_URL must be set");
-  const ledger = new PgLedger(DATABASE_URL);
+  const ledger = new PgLedger(DATABASE_URL, { tableName: TABLE });
   await ledger.init();
   const server = createGuardServer({
     rules: RULES,
@@ -145,18 +148,23 @@ describe("rolling window + restart persistence (PostgreSQL)", { skip: SKIP }, ()
   before(async () => {
     assert.ok(DATABASE_URL !== undefined && DATABASE_URL !== "", "DATABASE_URL must be set");
     admin = new pg.Pool({ connectionString: DATABASE_URL });
+    // Ensure the dedicated table exists before the first beforeEach cleanup.
+    const setup = new PgLedger(DATABASE_URL, { tableName: TABLE });
+    await setup.init();
+    await setup.close();
     upstream = createUpstream();
     upstreamUrl = await listen(upstream);
   });
 
   beforeEach(async () => {
-    await admin.query("DELETE FROM audit_entries");
+    await admin.query(`DELETE FROM ${TABLE}`);
     chargeRequestIds = [];
   });
 
   after(async () => {
     upstream.closeAllConnections();
     await closeServer(upstream);
+    await admin.query(`DROP TABLE IF EXISTS ${TABLE}`);
     await admin.end();
   });
 
@@ -326,7 +334,7 @@ describe("rolling window + restart persistence (PostgreSQL)", { skip: SKIP }, ()
       //    settled-spend sum equals exactly the $50.00 window limit.
       const duplicates = await admin.query<{ idempotency_key: string; n: number }>(
         `SELECT idempotency_key, count(*)::int AS n
-         FROM audit_entries
+         FROM ${TABLE}
          WHERE agent_id = $1 AND idempotency_key IS NOT NULL
          GROUP BY idempotency_key
          HAVING count(*) > 1`,
@@ -336,7 +344,7 @@ describe("rolling window + restart persistence (PostgreSQL)", { skip: SKIP }, ()
 
       const breakdown = await admin.query<{ outcome: string; code: string; n: number }>(
         `SELECT outcome, decision->>'code' AS code, count(*)::int AS n
-         FROM audit_entries
+         FROM ${TABLE}
          WHERE agent_id = $1
          GROUP BY outcome, decision->>'code'
          ORDER BY outcome, code`,
@@ -351,7 +359,7 @@ describe("rolling window + restart persistence (PostgreSQL)", { skip: SKIP }, ()
 
       const used = await admin.query<{ used: number }>(
         `SELECT coalesce(sum((request->'amount'->>'amount')::int), 0)::int AS used
-         FROM audit_entries
+         FROM ${TABLE}
          WHERE agent_id = $1 AND outcome = 'allowed' AND upstream_ok IS NOT FALSE`,
         [AGENT],
       );

@@ -89,12 +89,13 @@ npm run typecheck
 | `DATABASE_URL` | unset | Use `PgLedger` (PostgreSQL) instead of the in-memory ledger. |
 | `PAYMENT_ADAPTER` | `http` | `http` or `x402`. |
 | `AUDIT_BEARER_TOKEN` | unset | When set, `GET /audit` requires `Authorization: Bearer <token>` (constant-time comparison, 401 otherwise). `POST /pay`, `GET /health`, and unknown routes are unaffected; unset keeps local dev open. `demo-agent.ts` sends the same env var as its bearer credential. |
+| `PAY_BEARER_TOKEN` | unset | When set, `POST /pay` requires `Authorization: Bearer <token>` (constant-time comparison, 401 before the body is read or anything is audited/settled). Independent of `AUDIT_BEARER_TOKEN`; `GET /audit`, `GET /health`, and unknown routes are unaffected. `demo-agent.ts` sends the same env var on `/pay`. |
 | `DATABASE_SSL` | unset | `true` enables TLS to PostgreSQL with certificate verification. |
 | `DATABASE_SSL_REJECT_UNAUTHORIZED` | `true` | Set to `false` to allow self-signed / unverified server certificates (useful with `DATABASE_SSL=true` on managed PG). |
 | `DATABASE_STATEMENT_TIMEOUT_MS` | server default | PostgreSQL `statement_timeout` in ms. |
 | `DATABASE_CONNECTION_TIMEOUT_MS` | pg default | Pool `connectionTimeoutMillis` in ms. |
 
-All of the above can also be passed programmatically: `new PgLedger(url, { ssl, statementTimeoutMs, connectionTimeoutMs, onPoolError })` and `createGuardServer({ ..., authToken })`. `PgLedger` attaches a pool `error` listener so idle-client disconnects are logged (with the connection string and password redacted) instead of crashing the process. Startup failures and unhandled server errors are logged as redacted one-line messages — never raw headers, tokens, or connection strings — and error responses carry no internal details.
+All of the above can also be passed programmatically: `new PgLedger(url, { ssl, statementTimeoutMs, connectionTimeoutMs, tableName, onPoolError })` and `createGuardServer({ ..., authToken, payAuthToken })`. `tableName` (default `audit_entries`) must match `/^[a-z_][a-z0-9_]*$/`; index names are derived from it, which lets test suites or environments each use an isolated table in the same database. `PgLedger` attaches a pool `error` listener so idle-client disconnects are logged (with the connection string and password redacted) instead of crashing the process. Startup failures and unhandled server errors are logged as redacted one-line messages — never raw headers, tokens, or connection strings — and error responses carry no internal details.
 
 `npm start` runs the stack with a demo ruleset:
 
@@ -107,7 +108,7 @@ All of the above can also be passed programmatically: `new PgLedger(url, { ssl, 
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| `POST` | `/pay` | Body: `PaymentRequest` JSON; optional `X-Payment-Required` challenge header. Returns `200` / `403` / `502` with `{ decision, auditId, … }`. |
+| `POST` | `/pay` | Body: `PaymentRequest` JSON; optional `X-Payment-Required` challenge header. Requires `Authorization: Bearer <token>` when `PAY_BEARER_TOKEN` is set (401 otherwise). Returns `200` / `403` / `502` with `{ decision, auditId, … }`. |
 | `GET` | `/audit` | Filters: `?agentId=`, `?merchantId=`, `?outcome=allowed\|blocked`, `?limit=`. Newest first. Requires `Authorization: Bearer <token>` when `AUDIT_BEARER_TOKEN` is set (401 otherwise). |
 | `GET` | `/health` | `{ "ok": true }`. Always unauthenticated (for probes). |
 

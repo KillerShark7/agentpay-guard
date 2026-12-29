@@ -20,6 +20,9 @@ const RULES: PolicyRule[] = [
   { id: "max-per-day", type: "spending_limit", maxPerWindow: { limit: { amount: 5000, currency: "USD" }, window: "day" } },
 ];
 
+/** Dedicated table so this file can run in parallel with the other PG suites. */
+const TABLE = "mp_idempotency_entries";
+
 function listen(server: Server): Promise<string> {
   return new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -140,8 +143,8 @@ describe("multi-process idempotency (PostgreSQL)", { skip: SKIP }, () => {
   before(async () => {
     assert.ok(DATABASE_URL !== undefined && DATABASE_URL !== "", "DATABASE_URL must be set");
     admin = new pg.Pool({ connectionString: DATABASE_URL });
-    ledgerA = new PgLedger(DATABASE_URL);
-    ledgerB = new PgLedger(DATABASE_URL);
+    ledgerA = new PgLedger(DATABASE_URL, { tableName: TABLE });
+    ledgerB = new PgLedger(DATABASE_URL, { tableName: TABLE });
     await Promise.all([ledgerA.init(), ledgerB.init()]);
 
     upstream = createDedupingUpstream();
@@ -155,7 +158,7 @@ describe("multi-process idempotency (PostgreSQL)", { skip: SKIP }, () => {
   });
 
   beforeEach(async () => {
-    await admin.query("DELETE FROM audit_entries");
+    await admin.query(`DELETE FROM ${TABLE}`);
     chargesByKey = new Map();
     actualCharges = 0;
     onChargeHook = null;
@@ -172,6 +175,7 @@ describe("multi-process idempotency (PostgreSQL)", { skip: SKIP }, () => {
       ledgerA.close(),
       ledgerB.close(),
     ]);
+    await admin.query(`DROP TABLE IF EXISTS ${TABLE}`);
     await admin.end();
   });
 
@@ -220,10 +224,10 @@ describe("multi-process idempotency (PostgreSQL)", { skip: SKIP }, () => {
     // Upstream performed exactly one settlement per key (never two).
     assert.equal(actualCharges, ROUNDS);
 
-    // Exactly one audit_entries row per (agent_id, idempotency_key).
+    // Exactly one row per (agent_id, idempotency_key).
     const rows = await admin.query<{ idempotency_key: string; n: number }>(
       `SELECT idempotency_key, count(*)::int AS n
-       FROM audit_entries
+       FROM ${TABLE}
        WHERE agent_id = $1
        GROUP BY idempotency_key
        ORDER BY idempotency_key`,
@@ -262,7 +266,7 @@ describe("multi-process idempotency (PostgreSQL)", { skip: SKIP }, () => {
     assert.equal(actualCharges, 0, "blocked payments must never reach upstream");
 
     const rows = await admin.query<{ n: number }>(
-      `SELECT count(*)::int AS n FROM audit_entries WHERE agent_id = $1 AND idempotency_key = $2`,
+      `SELECT count(*)::int AS n FROM ${TABLE} WHERE agent_id = $1 AND idempotency_key = $2`,
       ["agent_blocked_race", "blocked-race"],
     );
     assert.equal(rows.rows[0]?.n, 1);
@@ -312,7 +316,7 @@ describe("multi-process idempotency (PostgreSQL)", { skip: SKIP }, () => {
 
     // Only the winner's row exists — the loser's entry was never written.
     const rows = await admin.query<{ id: string }>(
-      `SELECT id FROM audit_entries WHERE agent_id = $1 AND idempotency_key = $2`,
+      `SELECT id FROM ${TABLE} WHERE agent_id = $1 AND idempotency_key = $2`,
       ["agent_23505", "winner-key"],
     );
     assert.deepEqual(

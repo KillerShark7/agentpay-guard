@@ -28,8 +28,19 @@ const COLUMNS = `
   upstream
 `;
 
-const SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS audit_entries (
+const DEFAULT_TABLE_NAME = "audit_entries";
+/**
+ * Table names are interpolated into SQL (Postgres cannot bind identifiers),
+ * so they are restricted to plain lowercase snake_case identifiers. No dots,
+ * quotes, semicolons, or uppercase — which also rules out schema-qualified
+ * names; the table is created in the connection's default schema.
+ */
+const TABLE_NAME_PATTERN = /^[a-z_][a-z0-9_]*$/;
+
+/** Idempotent DDL for a validated table name; index names are scoped to the table. */
+function schemaSql(table: string): string {
+  return `
+CREATE TABLE IF NOT EXISTS ${table} (
   id TEXT PRIMARY KEY,
   created_at TIMESTAMPTZ NOT NULL,
   agent_id TEXT NOT NULL,
@@ -41,12 +52,13 @@ CREATE TABLE IF NOT EXISTS audit_entries (
   decision JSONB NOT NULL,
   upstream JSONB
 );
-CREATE UNIQUE INDEX IF NOT EXISTS audit_entries_agent_idempotency_idx
-  ON audit_entries (agent_id, idempotency_key)
+CREATE UNIQUE INDEX IF NOT EXISTS ${table}_agent_idempotency_idx
+  ON ${table} (agent_id, idempotency_key)
   WHERE idempotency_key IS NOT NULL;
-CREATE INDEX IF NOT EXISTS audit_entries_agent_created_idx
-  ON audit_entries (agent_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS ${table}_agent_created_idx
+  ON ${table} (agent_id, created_at DESC);
 `;
+}
 
 interface AuditRow {
   id: string;
@@ -97,6 +109,13 @@ export interface PgLedgerOptions {
   /** How long to wait for a pooled connection, in ms. Omit for pg's default. */
   connectionTimeoutMs?: number;
   /**
+   * Table backing this ledger. Default `"audit_entries"`. Must match
+   * `/^[a-z_][a-z0-9_]*$/` (it is interpolated into SQL as an identifier).
+   * Useful to isolate test suites or multiple environments in one database;
+   * index names are derived from the table name.
+   */
+  tableName?: string;
+  /**
    * Called for idle-client pool errors (e.g. the server dropping a
    * connection). Defaults to logging a message with connection secrets
    * redacted. The handler must not throw.
@@ -115,8 +134,19 @@ export interface PgLedgerOptions {
  */
 export class PgLedger implements AuditLog {
   private readonly pool: pg.Pool;
+  private readonly table: string;
 
   constructor(connectionString: string, options: PgLedgerOptions = {}) {
+    // Validate before touching the pool: the table name is interpolated into
+    // every statement below, so anything but a plain identifier is rejected.
+    const tableName = options.tableName ?? DEFAULT_TABLE_NAME;
+    if (!TABLE_NAME_PATTERN.test(tableName)) {
+      throw new Error(
+        `Invalid PgLedger tableName ${JSON.stringify(tableName)}: must match ${TABLE_NAME_PATTERN.source}.`,
+      );
+    }
+    this.table = tableName;
+
     const poolConfig: pg.PoolConfig = { connectionString };
     if (options.ssl === true) {
       poolConfig.ssl = { rejectUnauthorized: true };
@@ -149,9 +179,21 @@ export class PgLedger implements AuditLog {
     });
   }
 
-  /** Creates the table and indexes if they do not already exist. Idempotent. */
+  /**
+   * Creates the table and its indexes if they do not already exist. Idempotent
+   * and safe to call concurrently from multiple processes: `CREATE TABLE IF
+   * NOT EXISTS` alone can race on a fresh database (SQLSTATE 23505 on
+   * pg_type_typname_nsp_index), so the DDL runs as a single multi-statement
+   * implicit transaction holding a transaction-scoped advisory lock keyed on
+   * the table name. The lock is released automatically on commit/rollback.
+   */
   async init(): Promise<void> {
-    await this.pool.query(SCHEMA_SQL);
+    // this.table is validated against /^[a-z_][a-z0-9_]*$/ in the constructor,
+    // so inlining it here is safe. A parameterized query cannot carry
+    // multiple statements, hence the literal.
+    await this.pool.query(
+      `SELECT pg_advisory_xact_lock(hashtext('agentpay_guard_init:${this.table}'));\n${schemaSql(this.table)}`,
+    );
   }
 
   /** Ends the connection pool. */
@@ -165,7 +207,7 @@ export class PgLedger implements AuditLog {
     const upstream = entry.upstream === undefined ? null : JSON.stringify(entry.upstream);
     try {
       await this.pool.query(
-        `INSERT INTO audit_entries (${COLUMNS})
+        `INSERT INTO ${this.table} (${COLUMNS})
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [
           entry.id,
@@ -195,7 +237,7 @@ export class PgLedger implements AuditLog {
 
   async findById(id: string): Promise<AuditEntry | null> {
     const result = await this.pool.query<AuditRow>(
-      `SELECT ${COLUMNS} FROM audit_entries WHERE id = $1`,
+      `SELECT ${COLUMNS} FROM ${this.table} WHERE id = $1`,
       [id],
     );
     const row = result.rows[0];
@@ -204,7 +246,7 @@ export class PgLedger implements AuditLog {
 
   async findByIdempotencyKey(agentId: string, key: string): Promise<AuditEntry | null> {
     const result = await this.pool.query<AuditRow>(
-      `SELECT ${COLUMNS} FROM audit_entries
+      `SELECT ${COLUMNS} FROM ${this.table}
        WHERE agent_id = $1 AND idempotency_key = $2
        ORDER BY created_at DESC
        LIMIT 1`,
@@ -228,7 +270,7 @@ export class PgLedger implements AuditLog {
     if (query.from !== undefined) add("created_at >= $?::timestamptz", query.from);
     if (query.to !== undefined) add("created_at < $?::timestamptz", query.to);
 
-    let sql = `SELECT ${COLUMNS} FROM audit_entries`;
+    let sql = `SELECT ${COLUMNS} FROM ${this.table}`;
     if (conditions.length > 0) sql += ` WHERE ${conditions.join(" AND ")}`;
     sql += " ORDER BY created_at DESC";
     if (query.limit !== undefined) {

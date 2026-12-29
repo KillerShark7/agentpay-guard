@@ -49,12 +49,30 @@ export interface GuardServerOptions {
    */
   strictChallengeAmount?: boolean;
   /**
-   * When set to a non-empty string, `GET /audit` requires
-   * `Authorization: Bearer <token>` and answers 401 otherwise. `POST /pay`,
-   * `GET /health`, and unknown routes are unaffected. Leave unset (the
-   * default) for frictionless local development.
+   * Audit bearer token (`AUDIT_BEARER_TOKEN`). When set to a non-empty
+   * string, `GET /audit` requires `Authorization: Bearer <token>` and
+   * answers 401 otherwise. `POST /pay`, `GET /health`, and unknown routes
+   * are unaffected. Leave unset (the default) for frictionless local dev.
    */
   authToken?: string;
+  /**
+   * Pay bearer token (`PAY_BEARER_TOKEN`). When set to a non-empty string,
+   * `POST /pay` requires `Authorization: Bearer <token>` and answers 401
+   * otherwise (checked before the body is read or any ledger/adapter work
+   * happens). `GET /audit`, `GET /health`, and unknown routes are
+   * unaffected; independent of `authToken`. Unset/empty keeps `/pay` open.
+   */
+  payAuthToken?: string;
+}
+
+/** Static 401 used by both bearer-protected routes — never echoes the header or token. */
+function sendUnauthorized(res: ServerResponse, route: string): void {
+  sendJson(
+    res,
+    401,
+    { error: "UNAUTHORIZED", message: `${route} requires a valid Authorization: Bearer token.` },
+    { "www-authenticate": 'Bearer realm="agentpay-guard"' },
+  );
 }
 
 /**
@@ -280,6 +298,8 @@ export function createGuardServer(options: GuardServerOptions): Server {
   const strictChallengeAmount = options.strictChallengeAmount ?? false;
   const auditAuthToken =
     options.authToken !== undefined && options.authToken !== "" ? options.authToken : undefined;
+  const payAuthToken =
+    options.payAuthToken !== undefined && options.payAuthToken !== "" ? options.payAuthToken : undefined;
 
   /**
    * Tracks in-flight payments by `${agentId}\0${idempotencyKey}` so two
@@ -536,18 +556,18 @@ export function createGuardServer(options: GuardServerOptions): Server {
     const method = req.method ?? "GET";
 
     if (method === "POST" && url.pathname === "/pay") {
+      // Checked before the body is read or anything is evaluated/audited, so
+      // unauthenticated callers cannot probe validation or policy behavior.
+      if (payAuthToken !== undefined && !isAuthorized(req, payAuthToken)) {
+        sendUnauthorized(res, "POST /pay");
+        return;
+      }
       await handlePay(req, res);
       return;
     }
     if (method === "GET" && url.pathname === "/audit") {
       if (auditAuthToken !== undefined && !isAuthorized(req, auditAuthToken)) {
-        // 401 body is static: never echo the presented header or the token.
-        sendJson(
-          res,
-          401,
-          { error: "UNAUTHORIZED", message: "GET /audit requires a valid Authorization: Bearer token." },
-          { "www-authenticate": 'Bearer realm="agentpay-guard"' },
-        );
+        sendUnauthorized(res, "GET /audit");
         return;
       }
       await handleAudit(url, res);
@@ -572,10 +592,7 @@ export function createGuardServer(options: GuardServerOptions): Server {
       // Log only the error name/message, with any configured token redacted
       // (never the raw error object, headers, or request contents).
       const summary = err instanceof Error ? `${err.name}: ${err.message}` : "non-error thrown";
-      console.error(
-        "[agentpay-guard] unhandled error:",
-        redactSecrets(summary, auditAuthToken !== undefined ? [auditAuthToken] : []),
-      );
+      console.error("[agentpay-guard] unhandled error:", redactSecrets(summary, [auditAuthToken, payAuthToken]));
       if (!res.headersSent) {
         sendJson(res, 500, { error: "INTERNAL_ERROR", message: "Unexpected server error." });
       } else {

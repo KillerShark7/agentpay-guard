@@ -15,13 +15,15 @@
  * Works unchanged with `PAYMENT_ADAPTER=http` (default) and
  * `PAYMENT_ADAPTER=x402`.
  *
- * Env overrides: GUARD_URL, UPSTREAM_URL, AUDIT_BEARER_TOKEN (sent as the
- * bearer credential on GET /audit when the guard requires one).
+ * Env overrides: GUARD_URL, UPSTREAM_URL, PAY_BEARER_TOKEN (sent as the
+ * bearer credential on POST /pay), AUDIT_BEARER_TOKEN (sent as the bearer
+ * credential on GET /audit) — set them to the same values the guard uses.
  */
 import type { AuditEntry, DecisionOutcome, Money, PaymentRequest, PolicyDecision } from "./types.js";
 
 const UPSTREAM_URL = process.env["UPSTREAM_URL"] ?? "http://localhost:4021";
 const GUARD_URL = process.env["GUARD_URL"] ?? "http://localhost:4020";
+const PAY_BEARER_TOKEN = process.env["PAY_BEARER_TOKEN"] ?? "";
 const AGENT_ID = "demo-agent";
 
 interface PayResult {
@@ -65,11 +67,19 @@ async function postPay(payment: PaymentRequest, challengeHeader?: string): Promi
   if (challengeHeader !== undefined) {
     headers["x-payment-required"] = challengeHeader;
   }
+  if (PAY_BEARER_TOKEN !== "") {
+    headers["authorization"] = `Bearer ${PAY_BEARER_TOKEN}`;
+  }
   const res = await fetch(`${GUARD_URL}/pay`, {
     method: "POST",
     headers,
     body: JSON.stringify(payment),
   });
+  if (res.status === 401) {
+    throw new Error(
+      "POST /pay returned 401 Unauthorized — set PAY_BEARER_TOKEN to the token the guard expects.",
+    );
+  }
   const body = (await res.json()) as PayResult["body"];
   return {
     status: res.status,

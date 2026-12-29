@@ -11,6 +11,9 @@ const DATABASE_URL = process.env["DATABASE_URL"];
 const SKIP: string | false =
   DATABASE_URL === undefined || DATABASE_URL === "" ? "DATABASE_URL is not set" : false;
 
+/** Dedicated table so this file can run in parallel with the other PG suites. */
+const TABLE = "pg_ledger_test_entries";
+
 const T0 = "2026-01-01T10:00:00.000Z";
 const T1 = "2026-01-01T10:01:00.000Z";
 const T2 = "2026-01-01T10:02:00.000Z";
@@ -77,24 +80,26 @@ describe("PgLedger (PostgreSQL)", { skip: SKIP }, () => {
 
   before(async () => {
     assert.ok(DATABASE_URL !== undefined && DATABASE_URL !== "", "DATABASE_URL must be set");
-    ledger = new PgLedger(DATABASE_URL);
+    ledger = new PgLedger(DATABASE_URL, { tableName: TABLE });
     await ledger.init();
     admin = new pg.Pool({ connectionString: DATABASE_URL });
   });
 
   beforeEach(async () => {
-    // Isolate each test against the shared table.
-    await admin.query("DELETE FROM audit_entries");
+    // Isolate each test against this file's dedicated table.
+    await admin.query(`DELETE FROM ${TABLE}`);
   });
 
   after(async () => {
     await ledger.close();
+    await admin.query(`DROP TABLE IF EXISTS ${TABLE}`);
     await admin.end();
   });
 
   test("connects and queries with custom pool options (statement/connection timeouts)", async () => {
     assert.ok(DATABASE_URL !== undefined && DATABASE_URL !== "", "DATABASE_URL must be set");
     const configured = new PgLedger(DATABASE_URL, {
+      tableName: TABLE,
       statementTimeoutMs: 5000,
       connectionTimeoutMs: 5000,
     });
@@ -106,16 +111,21 @@ describe("PgLedger (PostgreSQL)", { skip: SKIP }, () => {
     }
   });
 
-  test("init() is idempotent and creates the audit_entries table", async () => {
+  test("init() is idempotent and creates this ledger's dedicated table", async () => {
     await ledger.init();
     const result = await admin.query<{ table: string | null }>(
-      "SELECT to_regclass('public.audit_entries')::text AS table",
+      "SELECT to_regclass($1)::text AS table",
+      [`public.${TABLE}`],
     );
-    assert.equal(result.rows[0]?.table, "audit_entries");
+    assert.equal(result.rows[0]?.table, TABLE);
 
     const entry = makeEntry({ id: "init-check" });
     await ledger.append(entry);
     assert.deepEqual(await ledger.findById("init-check"), entry);
+
+    // The row landed in the dedicated table.
+    const count = await admin.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${TABLE}`);
+    assert.equal(count.rows[0]?.n, 1);
   });
 
   test("append + findById round-trips an allowed entry with upstream and upstreamOk", async () => {
@@ -325,6 +335,35 @@ describe("PgLedger pool hardening", () => {
   function poolOf(ledger: PgLedger): pg.Pool {
     return (ledger as unknown as { pool: pg.Pool }).pool;
   }
+
+  test("rejects unsafe or malformed tableName values before touching the pool", () => {
+    const badNames = [
+      "audit_entries; DROP TABLE x",
+      "AuditEntries",
+      "1_entries",
+      "",
+      "public.audit_entries",
+      "audit-entries",
+      "audit entries",
+      "audit_entries'",
+    ];
+    for (const bad of badNames) {
+      assert.throws(
+        () => new PgLedger(DUMMY_URL, { tableName: bad }),
+        /Invalid PgLedger tableName/,
+        JSON.stringify(bad),
+      );
+    }
+  });
+
+  test("accepts a valid custom tableName", async () => {
+    const ledger = new PgLedger(DUMMY_URL, { tableName: "custom_entries_1" });
+    try {
+      assert.ok(poolOf(ledger) instanceof pg.Pool);
+    } finally {
+      await ledger.close();
+    }
+  });
 
   test("maps ssl, statementTimeoutMs, and connectionTimeoutMs onto the pool", async () => {
     const ledger = new PgLedger(DUMMY_URL, {

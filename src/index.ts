@@ -13,6 +13,7 @@
  *
  * Hardening env vars:
  *   AUDIT_BEARER_TOKEN                require `Authorization: Bearer` on GET /audit
+ *   PAY_BEARER_TOKEN                  require `Authorization: Bearer` on POST /pay
  *   DATABASE_SSL=true                 TLS to PostgreSQL (cert verified unless next var is false)
  *   DATABASE_SSL_REJECT_UNAUTHORIZED  "false" disables cert verification (self-signed PG)
  *   DATABASE_STATEMENT_TIMEOUT_MS     PostgreSQL statement_timeout
@@ -128,13 +129,22 @@ async function createLedger(): Promise<LedgerHandle> {
   return { ledger: new InMemoryLedger(), close: async () => {} };
 }
 
-const allowedCurl = `curl -sS -i -X POST ${GUARD_URL}/pay \\
-  -H 'content-type: application/json' \\
-  -d '{"id":"req_001","agentId":"agent_001","merchant":{"id":"acme","name":"Acme Cloud","category":"cloud"},"amount":{"amount":1000,"currency":"USD"},"description":"GPU compute","idempotencyKey":"order-001"}'`;
+/** Extra curl line for the pay token; references the env var, never its value. */
+function payAuthHeader(payAuthEnabled: boolean): string {
+  return payAuthEnabled ? ` \\\n  -H "Authorization: Bearer $PAY_BEARER_TOKEN"` : "";
+}
 
-const blockedCurl = `curl -sS -i -X POST ${GUARD_URL}/pay \\
-  -H 'content-type: application/json' \\
+function allowedCurl(payAuthEnabled: boolean): string {
+  return `curl -sS -i -X POST ${GUARD_URL}/pay \\
+  -H 'content-type: application/json'${payAuthHeader(payAuthEnabled)} \\
+  -d '{"id":"req_001","agentId":"agent_001","merchant":{"id":"acme","name":"Acme Cloud","category":"cloud"},"amount":{"amount":1000,"currency":"USD"},"description":"GPU compute","idempotencyKey":"order-001"}'`;
+}
+
+function blockedCurl(payAuthEnabled: boolean): string {
+  return `curl -sS -i -X POST ${GUARD_URL}/pay \\
+  -H 'content-type: application/json'${payAuthHeader(payAuthEnabled)} \\
   -d '{"id":"req_002","agentId":"agent_001","merchant":{"id":"acme","name":"Acme Cloud","category":"cloud"},"amount":{"amount":3000,"currency":"USD"},"description":"Annual plan ($30.00 > $25.00 limit)","idempotencyKey":"order-002"}'`;
+}
 
 function auditCurl(auditAuthEnabled: boolean): string {
   // Never print the token itself — reference the env var instead.
@@ -142,12 +152,12 @@ function auditCurl(auditAuthEnabled: boolean): string {
   return `curl -sS${authHeader} '${GUARD_URL}/audit?agentId=agent_001&limit=10'`;
 }
 
-function printCurls(auditAuthEnabled: boolean): void {
+function printCurls(auditAuthEnabled: boolean, payAuthEnabled: boolean): void {
   console.log("\nReady. Try these:\n");
   console.log(`# 1. Allowed payment ($10.00 to acme/cloud) -> 200 with 200 receipt`);
-  console.log(allowedCurl);
+  console.log(allowedCurl(payAuthEnabled));
   console.log(`\n# 2. Blocked by limit ($30.00 exceeds $25.00 per-transaction cap) -> 403`);
-  console.log(blockedCurl);
+  console.log(blockedCurl(payAuthEnabled));
   console.log(`\n# 3. Inspect the audit log for agent_001`);
   console.log(auditCurl(auditAuthEnabled));
   console.log("\n(Optional: GET /data on the mock upstream returns 402 Payment Required.)");
@@ -170,6 +180,11 @@ async function main(): Promise<void> {
   console.log(
     `[agentpay-guard] /audit auth: ${auditAuthEnabled ? "bearer token required" : "disabled (set AUDIT_BEARER_TOKEN to enable)"}`,
   );
+  const payAuthToken = process.env["PAY_BEARER_TOKEN"];
+  const payAuthEnabled = payAuthToken !== undefined && payAuthToken !== "";
+  console.log(
+    `[agentpay-guard] /pay auth: ${payAuthEnabled ? "bearer token required" : "disabled (set PAY_BEARER_TOKEN to enable)"}`,
+  );
   const upstream = createMockUpstream();
   const guard = createGuardServer({
     rules,
@@ -177,11 +192,12 @@ async function main(): Promise<void> {
     upstreamUrl: UPSTREAM_URL,
     adapter,
     ...(auditAuthEnabled ? { authToken } : {}),
+    ...(payAuthEnabled ? { payAuthToken } : {}),
   });
 
   await listen(upstream, UPSTREAM_PORT, "mock-upstream");
   await listen(guard, GUARD_PORT, "agentpay-guard");
-  printCurls(auditAuthEnabled);
+  printCurls(auditAuthEnabled, payAuthEnabled);
 
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
@@ -203,6 +219,7 @@ main().catch((err: unknown) => {
   const databaseUrl = process.env["DATABASE_URL"];
   const secrets = [
     process.env["AUDIT_BEARER_TOKEN"],
+    process.env["PAY_BEARER_TOKEN"],
     ...(databaseUrl !== undefined ? connectionSecrets(databaseUrl) : []),
   ];
   console.error("Failed to start agentpay-guard:", redactSecrets(message, secrets));

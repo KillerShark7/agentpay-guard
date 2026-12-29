@@ -42,7 +42,12 @@ interface Harness {
 }
 
 async function startHarness(
-  options: { rules?: PolicyRule[]; upstreamUrl?: string; authToken?: string } = {},
+  options: {
+    rules?: PolicyRule[];
+    upstreamUrl?: string;
+    authToken?: string;
+    payAuthToken?: string;
+  } = {},
 ): Promise<Harness> {
   const upstream = createMockUpstream();
   const mockUrl = await listen(upstream);
@@ -52,6 +57,7 @@ async function startHarness(
     ledger,
     upstreamUrl: options.upstreamUrl ?? mockUrl,
     authToken: options.authToken,
+    payAuthToken: options.payAuthToken,
   });
   const guardUrl = await listen(guard);
   return {
@@ -756,6 +762,148 @@ describe("GET /audit authentication", () => {
       assert.equal(res.status, 200);
     } finally {
       await h.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// POST /pay authentication (PAY_BEARER_TOKEN / payAuthToken)
+// ---------------------------------------------------------------------------
+
+describe("POST /pay authentication", () => {
+  const TOKEN = "test-pay-token-456";
+
+  test("returns 401 without a valid bearer token when configured, and 200 with a valid one", async () => {
+    const h = await startHarness({ payAuthToken: TOKEN });
+    try {
+      const payment = makePayment({ id: "req_pay_auth", idempotencyKey: "pay-auth-1" });
+
+      // Missing Authorization header -> 401, nothing audited, nothing charged.
+      const missing = await postPay(h.guardUrl, payment);
+      assert.equal(missing.status, 401);
+      assert.equal(missing.headers.get("www-authenticate")?.startsWith("Bearer"), true);
+      const missingBody = await readJson<PayBody>(missing);
+      assert.equal(missingBody.error, "UNAUTHORIZED");
+      assert.equal(JSON.stringify(missingBody).includes(TOKEN), false, "401 body must not leak the token");
+      assert.equal((await h.ledger.list()).length, 0);
+
+      // Wrong token: 401 and the presented value is never echoed.
+      const wrong = await fetch(`${h.guardUrl}/pay`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer nope" },
+        body: JSON.stringify(payment),
+      });
+      assert.equal(wrong.status, 401);
+      const wrongBody = await readJson<PayBody>(wrong);
+      assert.equal(wrongBody.error, "UNAUTHORIZED");
+      assert.equal(JSON.stringify(wrongBody).includes("nope"), false, "401 must not echo the presented token");
+
+      // Wrong scheme is rejected even with the right value.
+      const wrongScheme = await fetch(`${h.guardUrl}/pay`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Basic ${TOKEN}` },
+        body: JSON.stringify(payment),
+      });
+      assert.equal(wrongScheme.status, 401);
+
+      // Auth runs before body parsing: malformed JSON without a token is 401, not 400.
+      const badBody = await fetch(`${h.guardUrl}/pay`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{not json",
+      });
+      assert.equal(badBody.status, 401);
+
+      // Still nothing recorded after all rejected attempts.
+      assert.equal((await h.ledger.list()).length, 0);
+
+      // Correct bearer token: 200 and the payment is processed & audited.
+      const ok = await fetch(`${h.guardUrl}/pay`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
+        body: JSON.stringify(payment),
+      });
+      assert.equal(ok.status, 200);
+      const okBody = await readJson<PayBody>(ok);
+      assert.equal(okBody.decision?.outcome, "allowed");
+      assert.equal(typeof okBody.auditId, "string");
+      assert.equal((await h.ledger.list()).length, 1);
+
+      // Scheme is case-insensitive (RFC 7235); authorized blocked payments still get 403.
+      const blocked = await fetch(`${h.guardUrl}/pay`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `bearer ${TOKEN}` },
+        body: JSON.stringify(
+          makePayment({ id: "req_pay_auth_big", amount: { amount: 3000, currency: "USD" } }),
+        ),
+      });
+      assert.equal(blocked.status, 403);
+      assert.equal((await readJson<PayBody>(blocked)).decision?.code, "EXCEEDS_TRANSACTION_LIMIT");
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("/health and /audit stay open when only payAuthToken is configured", async () => {
+    const h = await startHarness({ payAuthToken: TOKEN });
+    try {
+      const health = await fetch(`${h.guardUrl}/health`);
+      assert.equal(health.status, 200);
+      assert.deepEqual(await readJson<{ ok: boolean }>(health), { ok: true });
+
+      // Independent of the audit token: setting payAuthToken does not lock /audit.
+      const audit = await fetch(`${h.guardUrl}/audit`);
+      assert.equal(audit.status, 200);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("pay and audit tokens are independent when both are configured", async () => {
+    const h = await startHarness({ payAuthToken: "pay-token", authToken: "audit-token" });
+    try {
+      const payment = makePayment({ id: "req_both" });
+
+      // The audit token is not accepted on /pay.
+      const auditOnPay = await fetch(`${h.guardUrl}/pay`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer audit-token" },
+        body: JSON.stringify(payment),
+      });
+      assert.equal(auditOnPay.status, 401);
+
+      // The pay token is not accepted on /audit.
+      const payOnAudit = await fetch(`${h.guardUrl}/audit`, {
+        headers: { authorization: "Bearer pay-token" },
+      });
+      assert.equal(payOnAudit.status, 401);
+
+      // Each token works on its own route.
+      const pay = await fetch(`${h.guardUrl}/pay`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer pay-token" },
+        body: JSON.stringify(payment),
+      });
+      assert.equal(pay.status, 200);
+      const audit = await fetch(`${h.guardUrl}/audit`, {
+        headers: { authorization: "Bearer audit-token" },
+      });
+      assert.equal(audit.status, 200);
+      assert.equal((await readJson<AuditEntry[]>(audit)).length, 1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("without payAuthToken (or with an empty one), POST /pay stays open", async () => {
+    for (const opts of [{}, { payAuthToken: "" }]) {
+      const h = await startHarness(opts);
+      try {
+        const res = await postPay(h.guardUrl, makePayment({ id: "req_open" }));
+        assert.equal(res.status, 200);
+      } finally {
+        await h.close();
+      }
     }
   });
 });
