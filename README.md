@@ -54,10 +54,14 @@ Requires Node.js 20+ and npm. No runtime dependencies.
 ```sh
 npm install
 npm start                     # boots mock upstream :4021 + guard :4020 and prints ready-to-run curls
+DATABASE_URL=postgres://localhost:5432/agentpay_guard npm start   # optional: persist the audit log in PostgreSQL 16
 npx tsx src/demo-agent.ts     # simulated agent: reads the 402 price, pays, retries, prints the audit table
 npm test                      # unit + integration tests (node:test, ephemeral ports)
+DATABASE_URL=postgres://localhost:5432/agentpay_guard npm test    # also runs the PgLedger tests against Postgres
 npm run typecheck
 ```
+
+**Ledger:** without `DATABASE_URL` the guard uses `InMemoryLedger` (zero config, process lifetime only). With `DATABASE_URL` set it uses `PgLedger`, which runs an idempotent `init()` to create the `audit_entries` table and its indexes — including a partial unique index on `(agent_id, idempotency_key)` that rejects duplicate charges across processes — and closes its pool on `SIGINT`/`SIGTERM`.
 
 `npm start` runs the stack with a demo ruleset:
 
@@ -91,6 +95,7 @@ src/
   types.ts          shared types: PaymentRequest, PolicyRule, PolicyDecision, AuditEntry
   policy.ts         evaluatePolicy — pure, fail-closed rule engine
   ledger.ts         AuditLog interface + InMemoryLedger (idempotency lookup, queries)
+  pg-ledger.ts      PgLedger — PostgreSQL-backed AuditLog (audit_entries table + indexes)
   server.ts         createGuardServer — POST /pay, GET /audit, GET /health
   mock-upstream.ts  mock paid API (POST /charge, GET /data → 402)
   index.ts          local entry point (`npm start`)
@@ -100,7 +105,7 @@ src/
 
 ## Limitations & roadmap to production
 
-- **In-memory ledger** — `InMemoryLedger` loses all audit data and idempotency keys on restart. The `AuditLog` interface is async and shaped for PostgreSQL: an `audit_entries` table with flat columns (uuid, agent_id, merchant_id, amount, currency, outcome, code, rule_id, upstream_ok, created_at) plus `jsonb` snapshots for `request`, `decision`, and `upstream`, and a unique constraint on `(agent_id, idempotency_key)` to close the multi-process idempotency race that the in-process in-flight gate cannot cover.
+- **Ledger persistence** — the default `InMemoryLedger` loses all audit data and idempotency keys on restart. Set `DATABASE_URL` to use `PgLedger` (PostgreSQL 16): `audit_entries` stores flat columns plus `jsonb` snapshots for `request`, `decision`, and `upstream`, and a partial unique index on `(agent_id, idempotency_key)` rejects duplicate charges with SQLSTATE 23505. Schema management is just `CREATE TABLE IF NOT EXISTS` inside `init()` — a real migration tool (e.g. `node-pg-migrate`) is still needed for schema evolution, and the server does not yet translate a unique-violation on concurrent inserts into an idempotent replay.
 - **Payment rails** — the only upstream adapter is a generic `POST {upstreamUrl}/charge` JSON call. Real Stripe and x402 / Agentic Commerce Protocol adapters (including responding to a `402` automatically when policy allows) are next.
 - **No authentication** — `/pay` and `/audit` are unauthenticated; production needs per-agent API keys or mTLS and per-agent rate limits.
 - **Static rules** — rules are hard-coded in `src/index.ts`; load them from a config file or database with versioning.

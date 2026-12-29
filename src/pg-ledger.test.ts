@@ -1,0 +1,263 @@
+import { after, before, beforeEach, describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import pg from "pg";
+
+import { PgLedger } from "./pg-ledger.js";
+import type { AuditEntry, DecisionOutcome, PaymentRequest, PolicyDecision } from "./types.js";
+
+const DATABASE_URL = process.env["DATABASE_URL"];
+const SKIP: string | false =
+  DATABASE_URL === undefined || DATABASE_URL === "" ? "DATABASE_URL is not set" : false;
+
+const T0 = "2026-01-01T10:00:00.000Z";
+const T1 = "2026-01-01T10:01:00.000Z";
+const T2 = "2026-01-01T10:02:00.000Z";
+const T3 = "2026-01-01T10:03:00.000Z";
+
+interface EntryOptions {
+  id?: string;
+  requestId?: string;
+  agentId?: string;
+  merchantId?: string;
+  outcome?: DecisionOutcome;
+  code?: string;
+  ruleId?: string | null;
+  createdAt?: string;
+  idempotencyKey?: string;
+  amount?: number;
+  currency?: string;
+  upstream?: unknown;
+  upstreamOk?: boolean;
+}
+
+/** Builds an AuditEntry directly (no clock, no uuid unless requested). */
+function makeEntry(opts: EntryOptions = {}): AuditEntry {
+  const outcome: DecisionOutcome = opts.outcome ?? "allowed";
+  const request: PaymentRequest = {
+    id: opts.requestId ?? "req_1",
+    agentId: opts.agentId ?? "agent_1",
+    merchant: { id: opts.merchantId ?? "acme", name: "Acme" },
+    amount: { amount: opts.amount ?? 1000, currency: opts.currency ?? "USD" },
+    createdAt: T0,
+  };
+  if (opts.idempotencyKey !== undefined) request.idempotencyKey = opts.idempotencyKey;
+
+  const decision: PolicyDecision = {
+    outcome,
+    ruleId: opts.ruleId !== undefined ? opts.ruleId : outcome === "blocked" ? "rule-1" : null,
+    code: opts.code ?? (outcome === "blocked" ? "MERCHANT_BLOCKED" : "ALLOWED"),
+    reason: "test fixture",
+    requestId: request.id,
+    evaluatedAt: opts.createdAt ?? T0,
+  };
+
+  const entry: AuditEntry = {
+    id: opts.id ?? randomUUID(),
+    requestId: request.id,
+    agentId: request.agentId,
+    merchantId: request.merchant.id,
+    amount: request.amount,
+    outcome,
+    ruleId: decision.ruleId,
+    code: decision.code,
+    request,
+    decision,
+    createdAt: opts.createdAt ?? T0,
+  };
+  if (opts.upstream !== undefined) entry.upstream = opts.upstream;
+  if (opts.upstreamOk !== undefined) entry.upstreamOk = opts.upstreamOk;
+  return entry;
+}
+
+describe("PgLedger (PostgreSQL)", { skip: SKIP }, () => {
+  let ledger!: PgLedger;
+  let admin!: pg.Pool;
+
+  before(async () => {
+    assert.ok(DATABASE_URL !== undefined && DATABASE_URL !== "", "DATABASE_URL must be set");
+    ledger = new PgLedger(DATABASE_URL);
+    await ledger.init();
+    admin = new pg.Pool({ connectionString: DATABASE_URL });
+  });
+
+  beforeEach(async () => {
+    // Isolate each test against the shared table.
+    await admin.query("DELETE FROM audit_entries");
+  });
+
+  after(async () => {
+    await ledger.close();
+    await admin.end();
+  });
+
+  test("init() is idempotent and creates the audit_entries table", async () => {
+    await ledger.init();
+    const result = await admin.query<{ table: string | null }>(
+      "SELECT to_regclass('public.audit_entries')::text AS table",
+    );
+    assert.equal(result.rows[0]?.table, "audit_entries");
+
+    const entry = makeEntry({ id: "init-check" });
+    await ledger.append(entry);
+    assert.deepEqual(await ledger.findById("init-check"), entry);
+  });
+
+  test("append + findById round-trips an allowed entry with upstream and upstreamOk", async () => {
+    const entry = makeEntry({
+      id: "entry-1",
+      upstream: {
+        charged: true,
+        receiptId: "rcpt_1",
+        amount: { amount: 1000, currency: "USD" },
+        nested: { lines: [1, 2, 3], meta: { ok: true, note: null } },
+      },
+      upstreamOk: true,
+    });
+    await ledger.append(entry);
+
+    const found = await ledger.findById("entry-1");
+    assert.deepEqual(found, entry);
+    assert.equal(found?.upstreamOk, true);
+  });
+
+  test("findById returns null for an unknown id", async () => {
+    assert.equal(await ledger.findById("does-not-exist"), null);
+  });
+
+  test("findByIdempotencyKey matches by agentId + key, is scoped by agent, and returns null on miss", async () => {
+    const e1 = makeEntry({ id: "e1", agentId: "agent_1", idempotencyKey: "key-1" });
+    const e2 = makeEntry({ id: "e2", agentId: "agent_2", idempotencyKey: "key-1" });
+    const noKey = makeEntry({ id: "e3", agentId: "agent_1" });
+    await ledger.append(e1);
+    await ledger.append(e2);
+    await ledger.append(noKey);
+
+    assert.deepEqual(await ledger.findByIdempotencyKey("agent_1", "key-1"), e1);
+    assert.deepEqual(await ledger.findByIdempotencyKey("agent_2", "key-1"), e2);
+    // Other agent, unknown key, and an entry without a key all miss.
+    assert.equal(await ledger.findByIdempotencyKey("agent_3", "key-1"), null);
+    assert.equal(await ledger.findByIdempotencyKey("agent_1", "unknown-key"), null);
+  });
+
+  test("rejects a duplicate (agent_id, idempotency_key) with SQLSTATE 23505", async () => {
+    const first = makeEntry({ id: "dup-1", agentId: "agent_1", idempotencyKey: "dup-key" });
+    const second = makeEntry({ id: "dup-2", agentId: "agent_1", idempotencyKey: "dup-key" });
+    await ledger.append(first);
+
+    await assert.rejects(
+      ledger.append(second),
+      (err: unknown) =>
+        typeof err === "object" &&
+        err !== null &&
+        (err as { code?: string }).code === "23505",
+      "expected unique_violation (23505)",
+    );
+
+    // Original row is untouched and no duplicate was written.
+    assert.deepEqual(await ledger.findByIdempotencyKey("agent_1", "dup-key"), first);
+    assert.equal(await ledger.findById("dup-2"), null);
+    assert.equal((await ledger.list({ agentId: "agent_1" })).length, 1);
+  });
+
+  test("allows the same idempotency key for different agents and multiple keyless entries", async () => {
+    await ledger.append(makeEntry({ id: "a1", agentId: "agent_1", idempotencyKey: "shared" }));
+    await ledger.append(makeEntry({ id: "a2", agentId: "agent_2", idempotencyKey: "shared" }));
+    await ledger.append(makeEntry({ id: "n1", agentId: "agent_1" }));
+    await ledger.append(makeEntry({ id: "n2", agentId: "agent_1" }));
+    assert.equal((await ledger.list()).length, 4);
+    assert.deepEqual(
+      (await ledger.list({ agentId: "agent_1" })).map((e) => e.id).sort(),
+      ["a1", "n1", "n2"],
+    );
+  });
+
+  test("list returns entries newest first regardless of insert order", async () => {
+    const old = makeEntry({ id: "e-old", createdAt: T0 });
+    const mid = makeEntry({ id: "e-mid", createdAt: T1 });
+    const fresh = makeEntry({ id: "e-new", createdAt: T2 });
+    // Insert out of chronological order.
+    await ledger.append(mid);
+    await ledger.append(old);
+    await ledger.append(fresh);
+
+    const entries = await ledger.list();
+    assert.deepEqual(
+      entries.map((e) => e.id),
+      ["e-new", "e-mid", "e-old"],
+    );
+    assert.deepEqual(entries[0], fresh);
+  });
+
+  test("list filters by agentId, merchantId, outcome, combinations, limit, from, and to", async () => {
+    await ledger.append(makeEntry({ id: "s1", agentId: "agent_1", merchantId: "acme", outcome: "allowed", createdAt: T0 }));
+    await ledger.append(makeEntry({ id: "s2", agentId: "agent_1", merchantId: "sketchy", outcome: "blocked", createdAt: T1 }));
+    await ledger.append(makeEntry({ id: "s3", agentId: "agent_2", merchantId: "acme", outcome: "allowed", createdAt: T2 }));
+    await ledger.append(makeEntry({ id: "s4", agentId: "agent_1", merchantId: "acme", outcome: "blocked", createdAt: T3 }));
+
+    const ids = async (query: Parameters<PgLedger["list"]>[0]): Promise<string[]> =>
+      (await ledger.list(query)).map((e) => e.id);
+
+    assert.deepEqual(await ids({}), ["s4", "s3", "s2", "s1"]);
+    assert.deepEqual(await ids({ agentId: "agent_1" }), ["s4", "s2", "s1"]);
+    assert.deepEqual(await ids({ merchantId: "acme" }), ["s4", "s3", "s1"]);
+    assert.deepEqual(await ids({ outcome: "blocked" }), ["s4", "s2"]);
+    assert.deepEqual(await ids({ outcome: "allowed" }), ["s3", "s1"]);
+    assert.deepEqual(await ids({ agentId: "agent_1", outcome: "allowed" }), ["s1"]);
+    assert.deepEqual(await ids({ agentId: "agent_1", merchantId: "acme", outcome: "blocked" }), ["s4"]);
+    assert.deepEqual(await ids({ agentId: "agent_2", outcome: "blocked" }), []);
+
+    // limit applies after ordering (newest first).
+    assert.deepEqual(await ids({ limit: 2 }), ["s4", "s3"]);
+    assert.deepEqual(await ids({ agentId: "agent_1", limit: 2 }), ["s4", "s2"]);
+
+    // from is inclusive, to is exclusive (matches InMemoryLedger).
+    assert.deepEqual(await ids({ from: T1 }), ["s4", "s3", "s2"]);
+    assert.deepEqual(await ids({ to: T2 }), ["s2", "s1"]);
+    assert.deepEqual(await ids({ from: T1, to: T3 }), ["s3", "s2"]);
+  });
+
+  test("round-trips upstream JSONB and omits upstream/upstreamOk on blocked entries", async () => {
+    const allowed = makeEntry({
+      id: "e-ok",
+      upstream: {
+        charged: true,
+        receiptId: "rcpt_9",
+        amount: { amount: 500, currency: "USD" },
+        merchant: { id: "acme", name: "Acme Cloud", category: "cloud" },
+      },
+      upstreamOk: true,
+    });
+    const failed = makeEntry({
+      id: "e-fail",
+      upstream: { error: "connect ECONNREFUSED 127.0.0.1:1" },
+      upstreamOk: false,
+    });
+    const blocked = makeEntry({ id: "e-blocked", outcome: "blocked" });
+    await ledger.append(allowed);
+    await ledger.append(failed);
+    await ledger.append(blocked);
+
+    const gotAllowed = await ledger.findById("e-ok");
+    assert.deepEqual(gotAllowed, allowed);
+    assert.equal(gotAllowed?.upstreamOk, true);
+
+    const gotFailed = await ledger.findById("e-fail");
+    assert.deepEqual(gotFailed, failed);
+    assert.equal(gotFailed?.upstreamOk, false);
+    assert.equal(gotFailed?.upstream !== undefined, true);
+
+    const gotBlocked = await ledger.findById("e-blocked");
+    assert.ok(gotBlocked !== null);
+    assert.deepEqual(gotBlocked, blocked);
+    assert.equal(gotBlocked.upstream, undefined);
+    assert.equal(gotBlocked.upstreamOk, undefined);
+    assert.equal("upstream" in gotBlocked, false);
+    assert.equal("upstreamOk" in gotBlocked, false);
+
+    // The same shape comes back through list().
+    const listed = await ledger.list({ outcome: "blocked" });
+    assert.equal(listed.length, 1);
+    assert.equal("upstream" in (listed[0] as AuditEntry), false);
+  });
+});

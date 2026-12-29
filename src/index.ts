@@ -4,10 +4,15 @@
  * Boots:
  *   - mock paid upstream on :4021  (POST /charge, GET /data -> 402)
  *   - agentpay-guard proxy on :4020 (POST /pay, GET /audit, GET /health)
+ *
+ * Ledger: PostgreSQL when DATABASE_URL is set (e.g.
+ * `DATABASE_URL=postgres://localhost:5432/agentpay_guard npm start`),
+ * otherwise in-memory.
  */
 import type { Server } from "node:http";
-import { InMemoryLedger } from "./ledger.js";
+import { InMemoryLedger, type AuditLog } from "./ledger.js";
 import { createMockUpstream } from "./mock-upstream.js";
+import { PgLedger } from "./pg-ledger.js";
 import { createGuardServer } from "./server.js";
 import type { PolicyRule } from "./types.js";
 
@@ -58,6 +63,32 @@ function listen(server: Server, port: number, label: string): Promise<void> {
   });
 }
 
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+  });
+}
+
+interface LedgerHandle {
+  ledger: AuditLog;
+  close: () => Promise<void>;
+}
+
+/**
+ * Uses PostgreSQL when DATABASE_URL is set (schema created via init());
+ * otherwise falls back to the zero-config in-memory ledger.
+ */
+async function createLedger(): Promise<LedgerHandle> {
+  const databaseUrl = process.env["DATABASE_URL"];
+  if (databaseUrl !== undefined && databaseUrl !== "") {
+    const pgLedger = new PgLedger(databaseUrl);
+    await pgLedger.init();
+    console.log("[agentpay-guard] using PostgreSQL ledger");
+    return { ledger: pgLedger, close: () => pgLedger.close() };
+  }
+  return { ledger: new InMemoryLedger(), close: async () => {} };
+}
+
 const allowedCurl = `curl -sS -i -X POST ${GUARD_URL}/pay \\
   -H 'content-type: application/json' \\
   -d '{"id":"req_001","agentId":"agent_001","merchant":{"id":"acme","name":"Acme Cloud","category":"cloud"},"amount":{"amount":1000,"currency":"USD"},"description":"GPU compute","idempotencyKey":"order-001"}'`;
@@ -80,13 +111,26 @@ function printCurls(): void {
 }
 
 async function main(): Promise<void> {
+  const { ledger, close: closeLedger } = await createLedger();
   const upstream = createMockUpstream();
-  const ledger = new InMemoryLedger();
   const guard = createGuardServer({ rules, ledger, upstreamUrl: UPSTREAM_URL });
 
   await listen(upstream, UPSTREAM_PORT, "mock-upstream");
   await listen(guard, GUARD_PORT, "agentpay-guard");
   printCurls();
+
+  let shuttingDown = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\n[agentpay-guard] ${signal} received, shutting down...`);
+    guard.closeAllConnections();
+    upstream.closeAllConnections();
+    await Promise.all([closeServer(guard), closeServer(upstream), closeLedger()]);
+    process.exit(0);
+  };
+  process.once("SIGINT", () => void shutdown("SIGINT"));
+  process.once("SIGTERM", () => void shutdown("SIGTERM"));
 }
 
 main().catch((err: unknown) => {
