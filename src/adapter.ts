@@ -16,14 +16,108 @@ export interface PaymentChallenge {
   amount?: Money;
 }
 
-/** Parses an X-Payment-Required header value into a PaymentChallenge. */
-export function parsePaymentChallenge(header: string): PaymentChallenge {
-  const challenge: PaymentChallenge = { header };
-  const match = /^(\d+)\s+([A-Z]{3})$/.exec(header.trim());
-  if (match !== null) {
-    challenge.amount = { amount: Number(match[1]), currency: match[2] ?? "" };
+/** A successfully parsed challenge: the amount is always present and positive. */
+export interface ParsedPaymentChallenge extends PaymentChallenge {
+  amount: Money;
+}
+
+/** Why a challenge header was rejected. All of these fail closed (403). */
+export type ChallengeErrorCode =
+  | "CHALLENGE_MALFORMED"
+  | "CHALLENGE_INVALID_AMOUNT"
+  | "CHALLENGE_CURRENCY_MISMATCH"
+  | "CHALLENGE_AMOUNT_MISMATCH";
+
+export type PaymentChallengeParseResult =
+  | { ok: true; challenge: ParsedPaymentChallenge }
+  | {
+      ok: false;
+      code: "CHALLENGE_MALFORMED" | "CHALLENGE_INVALID_AMOUNT";
+      message: string;
+    };
+
+const CHALLENGE_PATTERN = /^(-?\d+)\s+([A-Z]{3})$/;
+
+/**
+ * Strictly parses an X-Payment-Required header ("<minor units> <CURRENCY>").
+ * Unlike `parsePaymentChallenge`, it never silently drops an unparseable
+ * amount: malformed headers (`CHALLENGE_MALFORMED`) and non-positive /
+ * unsafe amounts (`CHALLENGE_INVALID_AMOUNT`) are distinguished by code.
+ */
+export function parsePaymentChallengeStrict(header: string): PaymentChallengeParseResult {
+  const match = CHALLENGE_PATTERN.exec(header.trim());
+  if (match === null) {
+    return {
+      ok: false,
+      code: "CHALLENGE_MALFORMED",
+      message: `X-Payment-Required must look like "<positive integer minor units> <ISO 4217 currency>", e.g. "500 USD"; got ${JSON.stringify(header)}.`,
+    };
   }
-  return challenge;
+  const amount = Number(match[1]);
+  const currency = match[2] ?? "";
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
+    return {
+      ok: false,
+      code: "CHALLENGE_INVALID_AMOUNT",
+      message: `X-Payment-Required amount must be a positive integer in minor units; got ${JSON.stringify(header)}.`,
+    };
+  }
+  return { ok: true, challenge: { header, amount: { amount, currency } } };
+}
+
+/**
+ * Lenient parser kept for callers that only want best-effort metadata: sets
+ * `amount` only when the header parses strictly; otherwise returns just the
+ * raw header. Use `parsePaymentChallengeStrict` / `checkPaymentChallenge`
+ * whenever the challenge gates a payment.
+ */
+export function parsePaymentChallenge(header: string): PaymentChallenge {
+  const parsed = parsePaymentChallengeStrict(header);
+  return parsed.ok ? parsed.challenge : { header };
+}
+
+export interface ChallengeCheckOptions {
+  /**
+   * When true, the challenge amount must equal the request amount exactly.
+   * When false (default), any positive challenge amount in the same currency
+   * is accepted; only the currency is enforced.
+   */
+  strictAmount?: boolean;
+}
+
+export type ChallengeCheckResult =
+  | { ok: true; challenge: ParsedPaymentChallenge }
+  | { ok: false; code: ChallengeErrorCode; message: string };
+
+/**
+ * Verifies an X-Payment-Required header against the amount the agent is
+ * asking to pay. Fails closed on malformed / non-positive values (always),
+ * on currency mismatch (always), and on amount mismatch (strict mode only).
+ */
+export function checkPaymentChallenge(
+  header: string,
+  requestAmount: Money,
+  options: ChallengeCheckOptions = {},
+): ChallengeCheckResult {
+  const parsed = parsePaymentChallengeStrict(header);
+  if (!parsed.ok) return parsed;
+
+  const challenge = parsed.challenge;
+  if (challenge.amount.currency !== requestAmount.currency) {
+    return {
+      ok: false,
+      code: "CHALLENGE_CURRENCY_MISMATCH",
+      message: `Payment challenge is for ${challenge.amount.amount} ${challenge.amount.currency} but the payment is in ${requestAmount.currency}.`,
+    };
+  }
+  if (options.strictAmount === true && challenge.amount.amount !== requestAmount.amount) {
+    return {
+      ok: false,
+      code: "CHALLENGE_AMOUNT_MISMATCH",
+      message: `Payment challenge amount ${challenge.amount.amount} does not match payment amount ${requestAmount.amount} ${requestAmount.currency}.`,
+    };
+  }
+  return { ok: true, challenge };
 }
 
 /** Everything an adapter needs to settle one allowed payment. */

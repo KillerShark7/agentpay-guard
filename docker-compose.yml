@@ -1,0 +1,27 @@
+# Optional contributor convenience. Local Homebrew PostgreSQL stays the
+# primary Mac workflow; use this if you prefer a throwaway container.
+#
+#   docker compose up -d
+#   DATABASE_URL=postgres://postgres:postgres@localhost:5432/agentpay_guard npm start
+#
+# If a local Postgres already holds port 5432, stop it or change the host
+# port below (e.g. "5433:5432") and use :5433 in DATABASE_URL.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: agentpay_guard
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d agentpay_guard"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - agentpay_guard_pgdata:/var/lib/postgresql/data
+
+volumes:
+  agentpay_guard_pgdata:

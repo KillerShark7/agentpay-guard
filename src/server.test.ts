@@ -42,7 +42,7 @@ interface Harness {
 }
 
 async function startHarness(
-  options: { rules?: PolicyRule[]; upstreamUrl?: string } = {},
+  options: { rules?: PolicyRule[]; upstreamUrl?: string; authToken?: string } = {},
 ): Promise<Harness> {
   const upstream = createMockUpstream();
   const mockUrl = await listen(upstream);
@@ -51,6 +51,7 @@ async function startHarness(
     rules: options.rules ?? DEFAULT_RULES,
     ledger,
     upstreamUrl: options.upstreamUrl ?? mockUrl,
+    authToken: options.authToken,
   });
   const guardUrl = await listen(guard);
   return {
@@ -658,6 +659,103 @@ describe("GET /audit", () => {
       const res = await getAudit(`?limit=${bad}`);
       assert.equal(res.status, 400, `limit=${bad}`);
       assert.equal((await readJson<PayBody>(res)).error, "INVALID_QUERY");
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// GET /audit authentication (AUDIT_BEARER_TOKEN / authToken)
+// ---------------------------------------------------------------------------
+
+describe("GET /audit authentication", () => {
+  const TOKEN = "test-audit-token-123";
+
+  test("returns 401 without a valid bearer token when configured, and 200 with a valid one", async () => {
+    const h = await startHarness({ authToken: TOKEN });
+    try {
+      // POST /pay is not gated by the audit token.
+      const payRes = await postPay(h.guardUrl, makePayment({ id: "req_auth", idempotencyKey: "auth-key" }));
+      assert.equal(payRes.status, 200);
+
+      // Missing Authorization header.
+      const missing = await fetch(`${h.guardUrl}/audit`);
+      assert.equal(missing.status, 401);
+      assert.equal(missing.headers.get("www-authenticate")?.startsWith("Bearer"), true);
+      const missingBody = await readJson<PayBody>(missing);
+      assert.equal(missingBody.error, "UNAUTHORIZED");
+      assert.equal(JSON.stringify(missingBody).includes(TOKEN), false, "401 body must not leak the token");
+
+      // Wrong token: 401 and the presented value is never echoed.
+      const wrong = await fetch(`${h.guardUrl}/audit`, {
+        headers: { authorization: "Bearer wrong-token" },
+      });
+      assert.equal(wrong.status, 401);
+      const wrongBody = await readJson<PayBody>(wrong);
+      assert.equal(wrongBody.error, "UNAUTHORIZED");
+      assert.equal(JSON.stringify(wrongBody).includes("wrong-token"), false, "401 must not echo the presented token");
+
+      // Wrong scheme ("Basic") is rejected even with the right value.
+      const wrongScheme = await fetch(`${h.guardUrl}/audit`, {
+        headers: { authorization: `Basic ${TOKEN}` },
+      });
+      assert.equal(wrongScheme.status, 401);
+
+      // Correct bearer token: 200 with the audit entries.
+      const ok = await fetch(`${h.guardUrl}/audit`, {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      assert.equal(ok.status, 200);
+      const entries = await readJson<AuditEntry[]>(ok);
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0]?.requestId, "req_auth");
+
+      // Scheme is case-insensitive (RFC 7235) and query filters still apply.
+      const lower = await fetch(`${h.guardUrl}/audit?agentId=agent_1&limit=1`, {
+        headers: { authorization: `bearer ${TOKEN}` },
+      });
+      assert.equal(lower.status, 200);
+      assert.equal((await readJson<AuditEntry[]>(lower)).length, 1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("/health and /pay stay unauthenticated, and auth runs before query validation", async () => {
+    const h = await startHarness({ authToken: TOKEN });
+    try {
+      const health = await fetch(`${h.guardUrl}/health`);
+      assert.equal(health.status, 200);
+      assert.deepEqual(await readJson<{ ok: boolean }>(health), { ok: true });
+
+      const pay = await postPay(h.guardUrl, makePayment({ id: "req_open_pay" }));
+      assert.equal(pay.status, 200);
+
+      // Unauthenticated requests get 401 even with a malformed query
+      // (which would otherwise be 400), so nothing leaks to anonymous callers.
+      const badQuery = await fetch(`${h.guardUrl}/audit?outcome=bogus`);
+      assert.equal(badQuery.status, 401);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("without authToken configured, GET /audit stays open (local dev)", async () => {
+    const h = await startHarness();
+    try {
+      const res = await fetch(`${h.guardUrl}/audit`);
+      assert.equal(res.status, 200);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("an empty authToken is treated as unset", async () => {
+    const h = await startHarness({ authToken: "" });
+    try {
+      const res = await fetch(`${h.guardUrl}/audit`);
+      assert.equal(res.status, 200);
+    } finally {
+      await h.close();
     }
   });
 });

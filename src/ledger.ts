@@ -6,20 +6,59 @@ export interface AuditQuery {
   agentId?: string;
   merchantId?: string;
   outcome?: DecisionOutcome;
-  /** Inclusive lower bound on `createdAt` (ISO 8601). */
+  /**
+   * Inclusive lower bound on `createdAt`. Any valid ISO 8601 timestamp;
+   * compared as an instant (UTC epoch), not as a string, so timezone
+   * offsets and TIMESTAMPTZ round-trips behave identically across ledgers.
+   */
   from?: string;
-  /** Exclusive upper bound on `createdAt` (ISO 8601). */
+  /** Exclusive upper bound on `createdAt` (ISO 8601, compared as an instant). */
   to?: string;
   limit?: number;
 }
 
+/** PostgreSQL SQLSTATE for unique_violation. */
+export const UNIQUE_VIOLATION_CODE = "23505";
+
 /**
- * Storage contract for the audit log. The in-memory ledger implements this
- * today; a PostgreSQL-backed implementation can be dropped in later without
- * touching callers. Methods are async to match a real database.
+ * Raised when an `AuditLog.append` conflicts with an existing row on a
+ * unique key — in practice a duplicate `(agent_id, idempotency_key)`. The
+ * PostgreSQL SQLSTATE is exposed directly as `code` ("23505") and the
+ * original driver error is kept as `cause`.
+ */
+export class UniqueViolationError extends Error {
+  readonly code = UNIQUE_VIOLATION_CODE;
+
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "UniqueViolationError";
+  }
+}
+
+/**
+ * True when `err` is a PostgreSQL unique_violation (SQLSTATE 23505), checking
+ * `err.code` and walking the `cause` chain for wrapped driver errors.
+ */
+export function isUniqueViolationError(err: unknown): boolean {
+  let current: unknown = err;
+  for (let depth = 0; depth < 5; depth++) {
+    if (current === null || typeof current !== "object") return false;
+    if ((current as { code?: unknown }).code === UNIQUE_VIOLATION_CODE) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+/**
+ * Storage contract for the audit log. `InMemoryLedger` and `PgLedger` both
+ * implement it; methods are async to match a real database.
  */
 export interface AuditLog {
-  /** Appends an entry. Entries are immutable once written. */
+  /**
+   * Appends an entry. Entries are immutable once written. Implementations
+   * enforcing a unique `(agent_id, idempotency_key)` must reject a duplicate
+   * with an error carrying code "23505" (see `UniqueViolationError`).
+   */
   append(entry: AuditEntry): Promise<void>;
   /** Returns matching entries, newest first. */
   list(query?: AuditQuery): Promise<AuditEntry[]>;
@@ -71,12 +110,22 @@ export class InMemoryLedger implements AuditLog {
   }
 
   async list(query: AuditQuery = {}): Promise<AuditEntry[]> {
+    // Time bounds are compared as UTC instants (parsed epoch ms), matching
+    // PgLedger's TIMESTAMPTZ semantics — never as raw strings. An unparseable
+    // bound or timestamp fails closed (matches nothing).
+    const hasRange = query.from !== undefined || query.to !== undefined;
+    const fromMs = query.from !== undefined ? Date.parse(query.from) : undefined;
+    const toMs = query.to !== undefined ? Date.parse(query.to) : undefined;
     const matched = this.entries.filter((e) => {
       if (query.agentId !== undefined && e.agentId !== query.agentId) return false;
       if (query.merchantId !== undefined && e.merchantId !== query.merchantId) return false;
       if (query.outcome !== undefined && e.outcome !== query.outcome) return false;
-      if (query.from !== undefined && e.createdAt < query.from) return false;
-      if (query.to !== undefined && e.createdAt >= query.to) return false;
+      if (hasRange) {
+        const ts = Date.parse(e.createdAt);
+        if (Number.isNaN(ts)) return false;
+        if (fromMs !== undefined && !(ts >= fromMs)) return false;
+        if (toMs !== undefined && !(ts < toMs)) return false;
+      }
       return true;
     });
     // Newest first.

@@ -35,6 +35,19 @@ Every `POST /pay` is evaluated by a pure, fail-closed `evaluatePolicy(request, r
 
 Window spend is summed from prior `allowed` audit entries for the same `agentId` and currency. Blocked attempts and entries whose upstream charge failed (`upstreamOk === false`) do not consume budget.
 
+### 402 challenge negotiation
+
+`POST /pay` accepts an optional `X-Payment-Required` header carrying the challenge the agent received from the paid resource (e.g. `500 USD`). When present, the guard verifies it before policy evaluation or any settlement, failing closed:
+
+| Check | Error code | When |
+| --- | --- | --- |
+| Header matches `<positive integer minor units> <CURRENCY>` | `CHALLENGE_MALFORMED` | always |
+| Challenge amount is greater than zero | `CHALLENGE_INVALID_AMOUNT` | always |
+| Challenge currency equals the payment currency | `CHALLENGE_CURRENCY_MISMATCH` | always |
+| Challenge amount equals the payment amount | `CHALLENGE_AMOUNT_MISMATCH` | only with `strictChallengeAmount: true` on `createGuardServer` |
+
+A failed check is a blocked decision: HTTP `403`, audited as a blocked entry (so it never consumes spend-window budget and idempotent replays keep the `403`), and nothing is signed or settled. A valid challenge is passed to the payment adapter — `X402Adapter` forwards the raw `X-Payment-Required` value to settlement. `parsePaymentChallengeStrict` / `checkPaymentChallenge` in `src/adapter.ts` expose the validation; the older `parsePaymentChallenge` remains as a lenient, best-effort helper that never exposes invalid amounts.
+
 ### Idempotency & replay
 
 If a request carries an `idempotencyKey`, a repeat for the same `agentId` + key is never re-charged. The cached audit entry is replayed with header `x-idempotent-replay: true` and body `{ decision, auditId, upstream, replayed: true }`, using the HTTP status of the original result:
@@ -69,6 +82,20 @@ npm run typecheck
 - `PAYMENT_ADAPTER=http` (default) — `HttpChargeAdapter`: generic `POST {upstreamUrl}/charge` JSON call.
 - `PAYMENT_ADAPTER=x402` — `X402Adapter`: signs a payment authorization and POSTs it to the settlement path (`/charge`) with `X-Payment-Required` (when a 402 challenge is supplied) and `Idempotency-Key` (when present). Header names default to `X-Payment` / `X-Payment-Signature` and are configurable (`paymentHeaderName`, `signatureHeaderName`), as is the `signer` callback. Without a custom signer it uses an offline, deterministic **demo signer** — not real cryptography.
 
+### Configuration & hardening
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | unset | Use `PgLedger` (PostgreSQL) instead of the in-memory ledger. |
+| `PAYMENT_ADAPTER` | `http` | `http` or `x402`. |
+| `AUDIT_BEARER_TOKEN` | unset | When set, `GET /audit` requires `Authorization: Bearer <token>` (constant-time comparison, 401 otherwise). `POST /pay`, `GET /health`, and unknown routes are unaffected; unset keeps local dev open. `demo-agent.ts` sends the same env var as its bearer credential. |
+| `DATABASE_SSL` | unset | `true` enables TLS to PostgreSQL with certificate verification. |
+| `DATABASE_SSL_REJECT_UNAUTHORIZED` | `true` | Set to `false` to allow self-signed / unverified server certificates (useful with `DATABASE_SSL=true` on managed PG). |
+| `DATABASE_STATEMENT_TIMEOUT_MS` | server default | PostgreSQL `statement_timeout` in ms. |
+| `DATABASE_CONNECTION_TIMEOUT_MS` | pg default | Pool `connectionTimeoutMillis` in ms. |
+
+All of the above can also be passed programmatically: `new PgLedger(url, { ssl, statementTimeoutMs, connectionTimeoutMs, onPoolError })` and `createGuardServer({ ..., authToken })`. `PgLedger` attaches a pool `error` listener so idle-client disconnects are logged (with the connection string and password redacted) instead of crashing the process. Startup failures and unhandled server errors are logged as redacted one-line messages — never raw headers, tokens, or connection strings — and error responses carry no internal details.
+
 `npm start` runs the stack with a demo ruleset:
 
 - allowlist `acme` (merchant id) and the `cloud` category
@@ -80,9 +107,9 @@ npm run typecheck
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| `POST` | `/pay` | Body: `PaymentRequest` JSON. Returns `200` / `403` / `502` with `{ decision, auditId, … }`. |
-| `GET` | `/audit` | Filters: `?agentId=`, `?merchantId=`, `?outcome=allowed\|blocked`, `?limit=`. Newest first. |
-| `GET` | `/health` | `{ "ok": true }` |
+| `POST` | `/pay` | Body: `PaymentRequest` JSON; optional `X-Payment-Required` challenge header. Returns `200` / `403` / `502` with `{ decision, auditId, … }`. |
+| `GET` | `/audit` | Filters: `?agentId=`, `?merchantId=`, `?outcome=allowed\|blocked`, `?limit=`. Newest first. Requires `Authorization: Bearer <token>` when `AUDIT_BEARER_TOKEN` is set (401 otherwise). |
+| `GET` | `/health` | `{ "ok": true }`. Always unauthenticated (for probes). |
 
 Mock upstream (`:4021`): `POST /charge` → `{ charged: true, receiptId, amount, merchant }`; `GET /data` → `402 Payment Required` with `X-Payment-Required: 500 USD`.
 
@@ -93,6 +120,20 @@ curl -sS -i -X POST http://localhost:4020/pay \
 
 curl -sS 'http://localhost:4020/audit?agentId=agent_001&limit=10'
 ```
+
+## CI & optional Docker Postgres
+
+Every push to `main` and every pull request runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on Node 22: `npm ci`, `npm run typecheck`, the database-free `npm test`, and then `npm test` again with `DATABASE_URL` pointing at a `postgres:16` service container so the `PgLedger`, multi-process `23505`, and restart-persistence suites run on every change.
+
+On a Mac with Homebrew PostgreSQL (`postgres://localhost:5432/agentpay_guard`) there is nothing else to install. If you prefer a throwaway container, a minimal [`docker-compose.yml`](docker-compose.yml) is included:
+
+```sh
+docker compose up -d
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/agentpay_guard npm start
+docker compose down          # add -v to also delete the data volume
+```
+
+The compose service binds host port `5432` as `postgres` / `postgres` with database `agentpay_guard` — stop the Homebrew Postgres first (or remap the host port and `DATABASE_URL`) if it already owns 5432.
 
 ## Project layout
 

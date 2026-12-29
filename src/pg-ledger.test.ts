@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import pg from "pg";
 
+import { isUniqueViolationError, UniqueViolationError } from "./ledger.js";
 import { PgLedger } from "./pg-ledger.js";
 import type { AuditEntry, DecisionOutcome, PaymentRequest, PolicyDecision } from "./types.js";
 
@@ -91,6 +92,20 @@ describe("PgLedger (PostgreSQL)", { skip: SKIP }, () => {
     await admin.end();
   });
 
+  test("connects and queries with custom pool options (statement/connection timeouts)", async () => {
+    assert.ok(DATABASE_URL !== undefined && DATABASE_URL !== "", "DATABASE_URL must be set");
+    const configured = new PgLedger(DATABASE_URL, {
+      statementTimeoutMs: 5000,
+      connectionTimeoutMs: 5000,
+    });
+    try {
+      await configured.init();
+      assert.equal(await configured.findById("missing"), null);
+    } finally {
+      await configured.close();
+    }
+  });
+
   test("init() is idempotent and creates the audit_entries table", async () => {
     await ledger.init();
     const result = await admin.query<{ table: string | null }>(
@@ -145,14 +160,19 @@ describe("PgLedger (PostgreSQL)", { skip: SKIP }, () => {
     const second = makeEntry({ id: "dup-2", agentId: "agent_1", idempotencyKey: "dup-key" });
     await ledger.append(first);
 
-    await assert.rejects(
-      ledger.append(second),
-      (err: unknown) =>
-        typeof err === "object" &&
-        err !== null &&
-        (err as { code?: string }).code === "23505",
-      "expected unique_violation (23505)",
-    );
+    let caught: unknown;
+    try {
+      await ledger.append(second);
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught instanceof UniqueViolationError, "expected UniqueViolationError");
+    assert.equal(caught.code, "23505");
+    assert.equal(caught.name, "UniqueViolationError");
+    assert.equal(isUniqueViolationError(caught), true);
+    // The original pg DatabaseError is preserved as `cause`.
+    assert.ok(caught.cause !== undefined);
+    assert.equal(isUniqueViolationError(caught.cause), true);
 
     // Original row is untouched and no duplicate was written.
     assert.deepEqual(await ledger.findByIdempotencyKey("agent_1", "dup-key"), first);
@@ -215,6 +235,12 @@ describe("PgLedger (PostgreSQL)", { skip: SKIP }, () => {
     assert.deepEqual(await ids({ from: T1 }), ["s4", "s3", "s2"]);
     assert.deepEqual(await ids({ to: T2 }), ["s2", "s1"]);
     assert.deepEqual(await ids({ from: T1, to: T3 }), ["s3", "s2"]);
+
+    // Non-UTC offsets are compared as instants on the timestamptz column:
+    // 12:00+02:00 == T1 (10:01Z); 12:02+02:00 == T2 (10:02Z).
+    assert.deepEqual(await ids({ from: "2026-01-01T12:01:00.000+02:00" }), ["s4", "s3", "s2"]);
+    assert.deepEqual(await ids({ to: "2026-01-01T12:02:00.000+02:00" }), ["s2", "s1"]);
+    assert.deepEqual(await ids({ from: T0 }), await ids({ from: "2026-01-01T12:00:00.000+02:00" }));
   });
 
   test("round-trips upstream JSONB and omits upstream/upstreamOk on blocked entries", async () => {
@@ -259,5 +285,113 @@ describe("PgLedger (PostgreSQL)", { skip: SKIP }, () => {
     const listed = await ledger.list({ outcome: "blocked" });
     assert.equal(listed.length, 1);
     assert.equal("upstream" in (listed[0] as AuditEntry), false);
+  });
+});
+
+// Runs regardless of DATABASE_URL — pure error-classification logic.
+describe("isUniqueViolationError", () => {
+  test("detects SQLSTATE 23505 on the error itself", () => {
+    assert.equal(isUniqueViolationError(Object.assign(new Error("duplicate key"), { code: "23505" })), true);
+    const wrapped = new UniqueViolationError("conflict");
+    assert.equal(wrapped.code, "23505");
+    assert.equal(isUniqueViolationError(wrapped), true);
+  });
+
+  test("walks the cause chain for wrapped driver errors", () => {
+    const driverError = Object.assign(new Error("duplicate key value violates unique constraint"), {
+      code: "23505",
+    });
+    const outer = new Error("append failed", { cause: driverError });
+    assert.equal(isUniqueViolationError(outer), true);
+    // Even when an intermediate wrapper carries a different non-PG code.
+    const intermediate = Object.assign(new Error("wrapper"), { code: "E_SOMETHING", cause: driverError });
+    assert.equal(isUniqueViolationError(new Error("outer", { cause: intermediate })), true);
+  });
+
+  test("returns false for other errors and non-errors", () => {
+    assert.equal(isUniqueViolationError(new Error("nope")), false);
+    assert.equal(isUniqueViolationError({ code: "23502" }), false);
+    assert.equal(isUniqueViolationError(new Error("boom", { cause: { code: "23502" } })), false);
+    assert.equal(isUniqueViolationError(undefined), false);
+    assert.equal(isUniqueViolationError(null), false);
+    assert.equal(isUniqueViolationError("23505"), false);
+  });
+});
+
+// Runs regardless of DATABASE_URL — constructing a pg.Pool does not connect.
+describe("PgLedger pool hardening", () => {
+  const DUMMY_URL = "postgres://user:pass@localhost:5432/db";
+
+  function poolOf(ledger: PgLedger): pg.Pool {
+    return (ledger as unknown as { pool: pg.Pool }).pool;
+  }
+
+  test("maps ssl, statementTimeoutMs, and connectionTimeoutMs onto the pool", async () => {
+    const ledger = new PgLedger(DUMMY_URL, {
+      ssl: { rejectUnauthorized: false },
+      statementTimeoutMs: 5000,
+      connectionTimeoutMs: 1234,
+    });
+    try {
+      const pool = poolOf(ledger);
+      assert.deepEqual(pool.options.ssl, { rejectUnauthorized: false });
+      assert.equal(pool.options.statement_timeout, 5000);
+      assert.equal(pool.options.connectionTimeoutMillis, 1234);
+    } finally {
+      await ledger.close();
+    }
+  });
+
+  test("ssl: true verifies the server certificate; ssl: false leaves TLS off", async () => {
+    const verified = new PgLedger(DUMMY_URL, { ssl: true });
+    const plain = new PgLedger(DUMMY_URL, { ssl: false });
+    try {
+      assert.deepEqual(poolOf(verified).options.ssl, { rejectUnauthorized: true });
+      const plainSsl = poolOf(plain).options.ssl;
+      assert.ok(plainSsl === undefined || plainSsl === false, "ssl must stay off");
+    } finally {
+      await Promise.all([verified.close(), plain.close()]);
+    }
+  });
+
+  test("attaches a pool error listener and routes idle-client errors to onPoolError without throwing", async () => {
+    const seen: Error[] = [];
+    const ledger = new PgLedger(DUMMY_URL, {
+      onPoolError: (err) => seen.push(err),
+    });
+    try {
+      const pool = poolOf(ledger);
+      assert.ok(pool.listenerCount("error") >= 1, "a pool error listener must be attached");
+      const boom = new Error("Connection terminated unexpectedly");
+      assert.doesNotThrow(() => pool.emit("error", boom));
+      assert.deepEqual(seen, [boom]);
+    } finally {
+      await ledger.close();
+    }
+  });
+
+  test("default pool error handler logs a redacted message (no connection string or password)", async () => {
+    const logged: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args.map((a) => String(a)).join(" "));
+    };
+    try {
+      const ledger = new PgLedger("postgres://user:s3cr3t-pw@localhost:5432/db");
+      poolOf(ledger).emit(
+        "error",
+        new Error(
+          "lost connection to postgres://user:s3cr3t-pw@localhost:5432/db using password s3cr3t-pw",
+        ),
+      );
+      await ledger.close();
+    } finally {
+      console.error = originalError;
+    }
+    const text = logged.join("\n");
+    assert.ok(text.length > 0, "default handler should log");
+    assert.equal(text.includes("s3cr3t-pw"), false, "password must be redacted");
+    assert.equal(text.includes("postgres://user:"), false, "connection string must be redacted");
+    assert.match(text, /\[redacted\]/);
   });
 });

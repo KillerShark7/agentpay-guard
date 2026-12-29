@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Typecheck & test (Node 22)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: agentpay_guard
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d agentpay_guard"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # Database-free run first: fast feedback, PgLedger suites skip cleanly.
+      - name: Tests (in-memory ledger, no database)
+        run: npm test
+
+      # Second run wires DATABASE_URL so the PgLedger, multi-process 23505,
+      # and restart-persistence suites execute against the postgres:16 service.
+      - name: Tests (PostgreSQL ledger, multi-process idempotency, restart persistence)
+        run: npm test
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/agentpay_guard

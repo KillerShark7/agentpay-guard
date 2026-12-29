@@ -1,18 +1,31 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import {
   createServer,
   type IncomingMessage,
   type Server,
   type ServerResponse,
 } from "node:http";
-import { HttpChargeAdapter, type PaymentAdapter } from "./adapter.js";
+import {
+  checkPaymentChallenge,
+  HttpChargeAdapter,
+  type PaymentAdapter,
+  type PaymentChallenge,
+} from "./adapter.js";
 import { evaluatePolicy } from "./policy.js";
-import { createAuditEntry, type AuditLog, type AuditQuery } from "./ledger.js";
+import {
+  createAuditEntry,
+  isUniqueViolationError,
+  type AuditLog,
+  type AuditQuery,
+} from "./ledger.js";
+import { redactSecrets } from "./redact.js";
 import type {
   AuditEntry,
   DecisionOutcome,
   Merchant,
   Money,
   PaymentRequest,
+  PolicyDecision,
   PolicyRule,
   SpendWindow,
 } from "./types.js";
@@ -29,6 +42,34 @@ export interface GuardServerOptions {
    * `new HttpChargeAdapter(upstreamUrl)` (generic `POST /charge`).
    */
   adapter?: PaymentAdapter;
+  /**
+   * When true, an `X-Payment-Required` challenge sent on `POST /pay` must
+   * match the request amount exactly (CHALLENGE_AMOUNT_MISMATCH otherwise).
+   * Default false: only the challenge currency is enforced.
+   */
+  strictChallengeAmount?: boolean;
+  /**
+   * When set to a non-empty string, `GET /audit` requires
+   * `Authorization: Bearer <token>` and answers 401 otherwise. `POST /pay`,
+   * `GET /health`, and unknown routes are unaffected. Leave unset (the
+   * default) for frictionless local development.
+   */
+  authToken?: string;
+}
+
+/**
+ * Constant-time comparison of an `Authorization: Bearer <token>` header
+ * against the expected token. Hashing both sides first keeps the comparison
+ * length-independent. Never logs or echoes the presented value.
+ */
+function isAuthorized(req: IncomingMessage, expectedToken: string): boolean {
+  const header = req.headers["authorization"];
+  if (typeof header !== "string") return false;
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  if (match === null) return false;
+  const presented = createHash("sha256").update(match[1] ?? "").digest();
+  const expected = createHash("sha256").update(expectedToken).digest();
+  return timingSafeEqual(presented, expected);
 }
 
 const WINDOW_MS: Record<SpendWindow, number> = {
@@ -37,6 +78,9 @@ const WINDOW_MS: Record<SpendWindow, number> = {
   week: 7 * 24 * 60 * 60 * 1000,
   month: 30 * 24 * 60 * 60 * 1000, // rolling 30 days
 };
+const SPEND_WINDOWS = Object.keys(WINDOW_MS) as SpendWindow[];
+/** Lookback of the largest window; bounds the ledger query in computeSpentInWindow. */
+const LARGEST_WINDOW_MS = WINDOW_MS.month;
 
 const MAX_BODY_BYTES = 1_000_000;
 
@@ -178,11 +222,20 @@ function parsePaymentRequest(raw: unknown): PaymentRequest {
 // --- Rolling window spend ---------------------------------------------------
 
 /**
- * Sums prior "allowed" audit entries for `agentId` in `currency` within each
- * rolling window ending at `nowIso`. Entries whose upstream charge failed
- * (`upstreamOk === false`) are skipped so a failed charge never burns the
- * agent's budget. Windows with no matching entries are omitted (the policy
- * engine treats them as zero spend).
+ * Sums prior settled spend for `agentId` in `currency` within each rolling
+ * window ending at `nowIso`.
+ *
+ * - Only `outcome === "allowed"` entries whose upstream charge succeeded
+ *   (`upstreamOk !== false`) count. Blocked attempts, challenge rejections,
+ *   and allowed-but-failed settlements never consume budget.
+ * - The ledger query is bounded with `from` to the largest window (month),
+ *   so history older than a month is never loaded and cost stays flat as an
+ *   agent's history grows.
+ * - Every bound check compares UTC epoch milliseconds parsed from ISO 8601
+ *   timestamps — never raw strings — so offsets (e.g. `+02:00`) and
+ *   PostgreSQL TIMESTAMPTZ round-trips cannot introduce timezone drift.
+ *   Entries dated in the future are ignored.
+ * - Windows with no matching entries are omitted (policy treats them as 0).
  */
 async function computeSpentInWindow(
   ledger: AuditLog,
@@ -191,19 +244,27 @@ async function computeSpentInWindow(
   nowIso: string,
 ): Promise<Partial<Record<SpendWindow, Money>>> {
   const nowMs = Date.parse(nowIso);
-  const allowed = await ledger.list({ agentId, outcome: "allowed" });
-  const totals: Partial<Record<SpendWindow, Money>> = {};
+  const from = new Date(nowMs - LARGEST_WINDOW_MS).toISOString();
+  const allowed = await ledger.list({ agentId, outcome: "allowed", from });
 
-  for (const window of Object.keys(WINDOW_MS) as SpendWindow[]) {
-    const cutoff = nowMs - WINDOW_MS[window]!;
+  // Pre-filter once: settled, same currency, valid timestamp not in the future.
+  const settled: Array<{ ts: number; amount: number }> = [];
+  for (const entry of allowed) {
+    if (entry.upstreamOk === false) continue;
+    if (entry.amount.currency !== currency) continue;
+    const ts = Date.parse(entry.createdAt);
+    if (Number.isNaN(ts) || ts > nowMs) continue;
+    settled.push({ ts, amount: entry.amount.amount });
+  }
+
+  const totals: Partial<Record<SpendWindow, Money>> = {};
+  for (const window of SPEND_WINDOWS) {
+    const cutoff = nowMs - WINDOW_MS[window];
     let sum = 0;
     let count = 0;
-    for (const entry of allowed) {
-      if (entry.upstreamOk === false) continue;
-      if (entry.amount.currency !== currency) continue;
-      const ts = Date.parse(entry.createdAt);
-      if (Number.isNaN(ts) || ts < cutoff || ts > nowMs) continue;
-      sum += entry.amount.amount;
+    for (const entry of settled) {
+      if (entry.ts < cutoff) continue;
+      sum += entry.amount;
       count += 1;
     }
     if (count > 0) totals[window] = { amount: sum, currency };
@@ -216,11 +277,17 @@ async function computeSpentInWindow(
 export function createGuardServer(options: GuardServerOptions): Server {
   const { rules, ledger, upstreamUrl } = options;
   const adapter: PaymentAdapter = options.adapter ?? new HttpChargeAdapter(upstreamUrl);
+  const strictChallengeAmount = options.strictChallengeAmount ?? false;
+  const auditAuthToken =
+    options.authToken !== undefined && options.authToken !== "" ? options.authToken : undefined;
 
   /**
    * Tracks in-flight payments by `${agentId}\0${idempotencyKey}` so two
    * concurrent requests with the same key cannot both pass the lookup and
    * charge upstream twice. Later arrivals wait, then replay the result.
+   * This only covers requests handled by THIS process; across processes the
+   * ledger's unique (agent_id, idempotency_key) index arbitrates instead —
+   * see `appendOrFindWinner`.
    */
   const inFlight = new Map<string, Promise<void>>();
 
@@ -262,15 +329,87 @@ export function createGuardServer(options: GuardServerOptions): Server {
     );
   }
 
-  async function processPayment(request: PaymentRequest, res: ServerResponse): Promise<void> {
+  /**
+   * Appends the entry, or — when another process already recorded the same
+   * (agentId, idempotencyKey) and the ledger rejects with a unique violation
+   * (SQLSTATE 23505) — returns the winning entry so the caller can replay it
+   * instead of failing with a 500. Returns null when our entry was written.
+   * Any other error, or a 23505 with no visible winner, is rethrown.
+   */
+  async function appendOrFindWinner(
+    request: PaymentRequest,
+    entry: AuditEntry,
+  ): Promise<AuditEntry | null> {
+    try {
+      await ledger.append(entry);
+      return null;
+    } catch (err) {
+      const key = request.idempotencyKey;
+      if (key !== undefined && isUniqueViolationError(err)) {
+        const winner = await ledger.findByIdempotencyKey(request.agentId, key);
+        if (winner !== null) return winner;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Records a blocked decision in the audit ledger and responds 403 (or
+   * replays the winner's entry when another process recorded this
+   * idempotency key first). Blocked entries never consume window budget.
+   */
+  async function recordBlockedAndRespond(
+    request: PaymentRequest,
+    decision: PolicyDecision,
+    res: ServerResponse,
+  ): Promise<void> {
+    const entry = createAuditEntry(request, decision);
+    const winner = await appendOrFindWinner(request, entry);
+    if (winner !== null) {
+      // Another process recorded this idempotency key first; replay its
+      // (blocked) decision instead of writing a duplicate.
+      sendReplay(res, winner);
+      return;
+    }
+    sendJson(res, 403, { decision, auditId: entry.id });
+  }
+
+  async function processPayment(
+    request: PaymentRequest,
+    res: ServerResponse,
+    challengeHeader?: string,
+  ): Promise<void> {
     const now = new Date().toISOString();
+
+    // 0. Challenge verification: when the caller forwarded the upstream's
+    // X-Payment-Required header from a 402, verify it against the amount the
+    // agent is asking to pay. Anything ambiguous fails closed BEFORE the
+    // policy engine or the adapter runs — nothing is signed or settled.
+    let paymentChallenge: PaymentChallenge | undefined;
+    if (challengeHeader !== undefined) {
+      const checked = checkPaymentChallenge(challengeHeader, request.amount, {
+        strictAmount: strictChallengeAmount,
+      });
+      if (!checked.ok) {
+        const challengeDecision: PolicyDecision = {
+          outcome: "blocked",
+          ruleId: null,
+          code: checked.code,
+          reason: checked.message,
+          requestId: request.id,
+          evaluatedAt: now,
+        };
+        await recordBlockedAndRespond(request, challengeDecision, res);
+        return;
+      }
+      paymentChallenge = checked.challenge;
+    }
+
     const spentInWindow = await computeSpentInWindow(ledger, request.agentId, request.amount.currency, now);
     const decision = evaluatePolicy(request, rules, { now, spentInWindow });
 
     if (decision.outcome === "blocked") {
-      const entry = createAuditEntry(request, decision);
-      await ledger.append(entry);
-      sendJson(res, 403, { decision, auditId: entry.id });
+      await recordBlockedAndRespond(request, decision, res);
       return;
     }
 
@@ -282,9 +421,18 @@ export function createGuardServer(options: GuardServerOptions): Server {
     const settlement = await adapter.charge({
       request,
       idempotencyKey: request.idempotencyKey,
+      ...(paymentChallenge !== undefined ? { paymentChallenge } : {}),
     });
     const entry = createAuditEntry(request, decision, settlement.body, settlement.ok);
-    await ledger.append(entry);
+    const winner = await appendOrFindWinner(request, entry);
+    if (winner !== null) {
+      // Lost a cross-process race: another instance inserted this
+      // (agentId, idempotencyKey) while we were settling. Discard our own
+      // result and replay the winner's stored response. (Adapters forward
+      // Idempotency-Key, so a dedupe-aware upstream charges only once.)
+      sendReplay(res, winner);
+      return;
+    }
 
     if (!settlement.ok) {
       sendJson(res, 502, {
@@ -302,6 +450,17 @@ export function createGuardServer(options: GuardServerOptions): Server {
     const request = parsePaymentRequest(await readJson(req));
     const key = request.idempotencyKey;
     const flightKey = key !== undefined ? `${request.agentId}\u0000${key}` : null;
+
+    // Optional 402 challenge forwarded by the agent (the exact header value
+    // it received from the paid resource). Repeated headers are joined, so
+    // the strict parser rejects them as malformed (fail closed).
+    const rawChallenge = req.headers["x-payment-required"];
+    const challengeHeader =
+      rawChallenge === undefined
+        ? undefined
+        : Array.isArray(rawChallenge)
+          ? rawChallenge.join(", ")
+          : rawChallenge;
 
     // 1. Idempotent replay: return the cached audit entry, never re-charge.
     if (key !== undefined && flightKey !== null) {
@@ -333,7 +492,7 @@ export function createGuardServer(options: GuardServerOptions): Server {
     }
 
     try {
-      await processPayment(request, res);
+      await processPayment(request, res, challengeHeader);
     } finally {
       if (flightKey !== null) {
         inFlight.delete(flightKey);
@@ -381,9 +540,20 @@ export function createGuardServer(options: GuardServerOptions): Server {
       return;
     }
     if (method === "GET" && url.pathname === "/audit") {
+      if (auditAuthToken !== undefined && !isAuthorized(req, auditAuthToken)) {
+        // 401 body is static: never echo the presented header or the token.
+        sendJson(
+          res,
+          401,
+          { error: "UNAUTHORIZED", message: "GET /audit requires a valid Authorization: Bearer token." },
+          { "www-authenticate": 'Bearer realm="agentpay-guard"' },
+        );
+        return;
+      }
       await handleAudit(url, res);
       return;
     }
+    // /health stays unauthenticated so probes keep working.
     if (method === "GET" && url.pathname === "/health") {
       sendJson(res, 200, { ok: true });
       return;
@@ -399,7 +569,13 @@ export function createGuardServer(options: GuardServerOptions): Server {
         }
         return;
       }
-      console.error("[agentpay-guard] unhandled error:", err);
+      // Log only the error name/message, with any configured token redacted
+      // (never the raw error object, headers, or request contents).
+      const summary = err instanceof Error ? `${err.name}: ${err.message}` : "non-error thrown";
+      console.error(
+        "[agentpay-guard] unhandled error:",
+        redactSecrets(summary, auditAuthToken !== undefined ? [auditAuthToken] : []),
+      );
       if (!res.headersSent) {
         sendJson(res, 500, { error: "INTERNAL_ERROR", message: "Unexpected server error." });
       } else {

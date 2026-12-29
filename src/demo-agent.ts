@@ -5,11 +5,18 @@
  *
  * 1. Hits the x402-style paid resource (GET :4021/data), reads the 402 and
  *    its X-Payment-Required header, and parses amount + currency.
- * 2. Sends three payments through the guard (:4020/pay): one allowed, an
- *    exact idempotent retry, and one oversized payment that should be blocked.
+ * 2. Sends three payments through the guard (:4020/pay): one allowed (with
+ *    the 402 challenge forwarded as `X-Payment-Required` so the guard can
+ *    verify it against the requested amount and the x402 adapter can pass it
+ *    to settlement), an exact idempotent retry, and one oversized payment
+ *    that should be blocked by the spending limit.
  * 3. Prints the guard's audit log (:4020/audit?limit=10) as a table.
  *
- * Env overrides: GUARD_URL, UPSTREAM_URL.
+ * Works unchanged with `PAYMENT_ADAPTER=http` (default) and
+ * `PAYMENT_ADAPTER=x402`.
+ *
+ * Env overrides: GUARD_URL, UPSTREAM_URL, AUDIT_BEARER_TOKEN (sent as the
+ * bearer credential on GET /audit when the guard requires one).
  */
 import type { AuditEntry, DecisionOutcome, Money, PaymentRequest, PolicyDecision } from "./types.js";
 
@@ -53,10 +60,14 @@ function printTable(headers: string[], rows: string[][]): void {
 
 // --- HTTP helpers -----------------------------------------------------------
 
-async function postPay(payment: PaymentRequest): Promise<PayResult> {
+async function postPay(payment: PaymentRequest, challengeHeader?: string): Promise<PayResult> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (challengeHeader !== undefined) {
+    headers["x-payment-required"] = challengeHeader;
+  }
   const res = await fetch(`${GUARD_URL}/pay`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers,
     body: JSON.stringify(payment),
   });
   const body = (await res.json()) as PayResult["body"];
@@ -107,8 +118,10 @@ async function main(): Promise<void> {
     `   -> HTTP ${dataRes.status} Payment Required, X-Payment-Required: ${requiredHeader} (parsed ${price.amount} ${price.currency} minor units = ${formatMoney(price)})\n`,
   );
 
-  // Step 2: three payment attempts through the guard.
-  console.log(`2. POST ${GUARD_URL}/pay`);
+  // Step 2: three payment attempts through the guard. Attempts 1 and 2
+  // forward the 402 challenge header so the guard verifies the amount and
+  // the x402 adapter can attach it to settlement.
+  console.log(`2. POST ${GUARD_URL}/pay  (challenge header: X-Payment-Required: ${requiredHeader})`);
   const payment: PaymentRequest = {
     id: "demo-req-1",
     agentId: AGENT_ID,
@@ -119,11 +132,11 @@ async function main(): Promise<void> {
     createdAt: new Date().toISOString(),
   };
 
-  const first = await postPay(payment);
+  const first = await postPay(payment, requiredHeader);
   printAttempt(`attempt 1: allowed payment (key=demo-1, ${formatMoney(price)})`, first);
 
-  // Exact retry: same id, same idempotency key, same body.
-  const retry = await postPay(payment);
+  // Exact retry: same id, same idempotency key, same body, same challenge.
+  const retry = await postPay(payment, requiredHeader);
   printAttempt(`attempt 2: exact retry (key=demo-1)`, retry);
 
   const oversized: PaymentRequest = {
@@ -140,9 +153,21 @@ async function main(): Promise<void> {
 
   console.log("");
 
-  // Step 3: audit log summary.
+  // Step 3: audit log summary. If the guard has AUDIT_BEARER_TOKEN set,
+  // send the same token as a bearer credential (never logged or printed).
   console.log(`3. GET ${GUARD_URL}/audit?limit=10`);
-  const auditRes = await fetch(`${GUARD_URL}/audit?limit=10`);
+  const auditToken = process.env["AUDIT_BEARER_TOKEN"];
+  const auditRes = await fetch(
+    `${GUARD_URL}/audit?limit=10`,
+    auditToken !== undefined && auditToken !== ""
+      ? { headers: { authorization: `Bearer ${auditToken}` } }
+      : undefined,
+  );
+  if (auditRes.status === 401) {
+    throw new Error(
+      "GET /audit returned 401 Unauthorized — set AUDIT_BEARER_TOKEN to the token the guard expects.",
+    );
+  }
   const entries = (await auditRes.json()) as AuditEntry[];
   console.log(`   -> ${entries.length} entr${entries.length === 1 ? "y" : "ies"} (newest first)\n`);
 
