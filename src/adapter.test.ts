@@ -1,0 +1,539 @@
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+
+import {
+  HttpChargeAdapter,
+  parsePaymentChallenge,
+  X402Adapter,
+  type AdapterChargeInput,
+} from "./adapter.js";
+import { InMemoryLedger } from "./ledger.js";
+import { createMockUpstream } from "./mock-upstream.js";
+import { createGuardServer } from "./server.js";
+import type { PaymentRequest, PolicyRule } from "./types.js";
+
+// --- Helpers ----------------------------------------------------------------
+
+function listen(server: Server): Promise<string> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      const address = server.address() as AddressInfo;
+      resolve(`http://127.0.0.1:${address.port}`);
+    });
+  });
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.close((err) => (err ? reject(err) : resolve()));
+  });
+}
+
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {},
+): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "content-type": "application/json",
+    "content-length": Buffer.byteLength(payload),
+    ...headers,
+  });
+  res.end(payload);
+}
+
+interface CapturedRequest {
+  method: string;
+  url: string;
+  headers: IncomingMessage["headers"];
+  body: string;
+}
+
+interface CaptureServer {
+  url: string;
+  requests: CapturedRequest[];
+  close: () => Promise<void>;
+}
+
+/** Ephemeral HTTP server that records every request before delegating. */
+async function startCapture(
+  handler: (req: CapturedRequest, res: ServerResponse, index: number) => void,
+): Promise<CaptureServer> {
+  const requests: CapturedRequest[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const captured: CapturedRequest = {
+        method: req.method ?? "",
+        url: req.url ?? "",
+        headers: req.headers,
+        body: Buffer.concat(chunks).toString("utf8"),
+      };
+      const index = requests.length;
+      requests.push(captured);
+      handler(captured, res, index);
+    });
+  });
+  const url = await listen(server);
+  return {
+    url,
+    requests,
+    close: async () => {
+      server.closeAllConnections();
+      await closeServer(server);
+    },
+  };
+}
+
+function makePayment(overrides: Partial<PaymentRequest> = {}): PaymentRequest {
+  return {
+    id: "req_1",
+    agentId: "agent_1",
+    merchant: { id: "acme", name: "Acme Cloud", category: "cloud" },
+    amount: { amount: 1000, currency: "USD" },
+    createdAt: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function headerValue(req: CapturedRequest, name: string): string | undefined {
+  const value = req.headers[name];
+  return Array.isArray(value) ? value[0] : value;
+}
+
+// ---------------------------------------------------------------------------
+// HttpChargeAdapter
+// ---------------------------------------------------------------------------
+
+describe("HttpChargeAdapter", () => {
+  test("POSTs the PaymentRequest to /charge, returns 200 body and extracts the receipt", async () => {
+    const upstream = await startCapture((req, res) => {
+      const parsed = JSON.parse(req.body) as PaymentRequest;
+      sendJson(res, 200, {
+        charged: true,
+        receiptId: "rcpt_abc",
+        amount: parsed.amount,
+        merchant: parsed.merchant,
+      });
+    });
+    try {
+      const adapter = new HttpChargeAdapter(upstream.url);
+      assert.equal(adapter.name, "http");
+
+      const request = makePayment({ idempotencyKey: "idem-1" });
+      const result = await adapter.charge({ request, idempotencyKey: "idem-1" });
+
+      assert.equal(result.ok, true);
+      assert.equal(result.status, 200);
+      assert.equal(result.paymentReceipt, "rcpt_abc");
+      assert.deepEqual(result.body, {
+        charged: true,
+        receiptId: "rcpt_abc",
+        amount: request.amount,
+        merchant: request.merchant,
+      });
+
+      assert.equal(upstream.requests.length, 1);
+      const seen = upstream.requests[0];
+      assert.ok(seen !== undefined);
+      assert.equal(seen.method, "POST");
+      assert.equal(seen.url, "/charge");
+      assert.equal(headerValue(seen, "content-type"), "application/json");
+      assert.equal(headerValue(seen, "idempotency-key"), "idem-1");
+      assert.deepEqual(JSON.parse(seen.body), request);
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  test("honors a custom chargePath and a trailing slash on upstreamUrl", async () => {
+    const upstream = await startCapture((_req, res) => sendJson(res, 200, { charged: true }));
+    try {
+      const adapter = new HttpChargeAdapter(`${upstream.url}/`, { chargePath: "v2/charge" });
+      const result = await adapter.charge({ request: makePayment() });
+      assert.equal(result.ok, true);
+      assert.equal(upstream.requests[0]?.url, "/v2/charge");
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  test("returns ok: false with the parsed body on a 500", async () => {
+    const upstream = await startCapture((_req, res) => sendJson(res, 500, { error: "boom" }));
+    try {
+      const adapter = new HttpChargeAdapter(upstream.url);
+      const result = await adapter.charge({ request: makePayment() });
+      assert.equal(result.ok, false);
+      assert.equal(result.status, 500);
+      assert.deepEqual(result.body, { error: "boom" });
+      assert.equal(result.paymentReceipt, undefined);
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  test("returns ok: false on 402 Payment Required", async () => {
+    const upstream = await startCapture((_req, res) =>
+      sendJson(res, 402, { error: "PAYMENT_REQUIRED", price: "500 USD" }),
+    );
+    try {
+      const adapter = new HttpChargeAdapter(upstream.url);
+      const result = await adapter.charge({ request: makePayment() });
+      assert.equal(result.ok, false);
+      assert.equal(result.status, 402);
+      assert.equal(result.paymentReceipt, undefined);
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  test("returns ok: false, status 0 when the connection is refused", async () => {
+    const adapter = new HttpChargeAdapter("http://127.0.0.1:1");
+    const result = await adapter.charge({ request: makePayment() });
+    assert.equal(result.ok, false);
+    assert.equal(result.status, 0);
+    assert.ok(typeof (result.body as { error?: unknown }).error === "string");
+  });
+
+  test("extracts paymentReceipt from the X-Payment-Receipt header, falling back to body", async () => {
+    const upstream = await startCapture((_req, res, index) => {
+      if (index === 0) {
+        sendJson(res, 200, { charged: true, receiptId: "rcpt_body" }, { "x-payment-receipt": "rcpt_header" });
+      } else {
+        sendJson(res, 200, { charged: true, receipt: "rcpt_body_only" });
+      }
+    });
+    try {
+      const adapter = new HttpChargeAdapter(upstream.url);
+      const first = await adapter.charge({ request: makePayment() });
+      assert.equal(first.paymentReceipt, "rcpt_header");
+      const second = await adapter.charge({ request: makePayment() });
+      assert.equal(second.paymentReceipt, "rcpt_body_only");
+    } finally {
+      await upstream.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// X402Adapter
+// ---------------------------------------------------------------------------
+
+describe("X402Adapter", () => {
+  test("sends default payment/signature headers plus challenge and idempotency context", async () => {
+    const upstream = await startCapture((_req, res) =>
+      sendJson(res, 200, { charged: true, receiptId: "rcpt_x402" }),
+    );
+    try {
+      const adapter = new X402Adapter({ upstreamUrl: upstream.url });
+      assert.equal(adapter.name, "x402");
+
+      const challenge = parsePaymentChallenge("500 USD");
+      assert.deepEqual(challenge, { header: "500 USD", amount: { amount: 500, currency: "USD" } });
+
+      const request = makePayment();
+      const result = await adapter.charge({
+        request,
+        idempotencyKey: "idem-9",
+        paymentChallenge: challenge,
+      });
+
+      assert.equal(result.ok, true);
+      assert.equal(result.status, 200);
+      assert.equal(result.paymentReceipt, "rcpt_x402");
+
+      const seen = upstream.requests[0];
+      assert.ok(seen !== undefined);
+      assert.equal(seen.method, "POST");
+      assert.equal(seen.url, "/charge");
+      assert.equal(headerValue(seen, "content-type"), "application/json");
+      assert.equal(headerValue(seen, "x-payment-required"), "500 USD");
+      assert.equal(headerValue(seen, "idempotency-key"), "idem-9");
+      assert.match(headerValue(seen, "x-payment") ?? "", /^x402-demo /);
+      assert.match(headerValue(seen, "x-payment-signature") ?? "", /^[0-9a-f]{32}$/);
+      assert.deepEqual(JSON.parse(seen.body), request);
+
+      // Without a challenge, X-Payment-Required is not sent.
+      await adapter.charge({ request });
+      assert.equal(headerValue(upstream.requests[1] as CapturedRequest, "x-payment-required"), undefined);
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  test("uses custom payment and signature header names", async () => {
+    const upstream = await startCapture((_req, res) => sendJson(res, 200, { charged: true }));
+    try {
+      const adapter = new X402Adapter({
+        upstreamUrl: upstream.url,
+        paymentHeaderName: "X-AgentPay-Token",
+        signatureHeaderName: "X-AgentPay-Sig",
+        signer: () => ({ payment: "pay-token", signature: "sig-token" }),
+      });
+      const result = await adapter.charge({ request: makePayment() });
+      assert.equal(result.ok, true);
+
+      const seen = upstream.requests[0];
+      assert.ok(seen !== undefined);
+      assert.equal(headerValue(seen, "x-agentpay-token"), "pay-token");
+      assert.equal(headerValue(seen, "x-agentpay-sig"), "sig-token");
+      assert.equal(headerValue(seen, "x-payment"), undefined);
+      assert.equal(headerValue(seen, "x-payment-signature"), undefined);
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  test("calls a custom (async) signer with the full charge input and omits an absent signature", async () => {
+    const upstream = await startCapture((_req, res) => sendJson(res, 200, { charged: true }));
+    try {
+      const calls: AdapterChargeInput[] = [];
+      const adapter = new X402Adapter({
+        upstreamUrl: upstream.url,
+        signer: async (input) => {
+          calls.push(input);
+          return { payment: "signed-token" };
+        },
+      });
+
+      const challenge = parsePaymentChallenge("500 USD");
+      const request = makePayment({ idempotencyKey: "idem-s" });
+      const result = await adapter.charge({
+        request,
+        idempotencyKey: "idem-s",
+        paymentChallenge: challenge,
+      });
+
+      assert.equal(result.ok, true);
+      assert.equal(calls.length, 1);
+      const call = calls[0];
+      assert.ok(call !== undefined);
+      assert.deepEqual(call.request, request);
+      assert.equal(call.idempotencyKey, "idem-s");
+      assert.deepEqual(call.paymentChallenge, challenge);
+
+      const seen = upstream.requests[0];
+      assert.ok(seen !== undefined);
+      assert.equal(headerValue(seen, "x-payment"), "signed-token");
+      assert.equal(headerValue(seen, "x-payment-signature"), undefined);
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  test("honors a custom settlementPath", async () => {
+    const upstream = await startCapture((_req, res) => sendJson(res, 200, { charged: true }));
+    try {
+      const adapter = new X402Adapter({ upstreamUrl: upstream.url, settlementPath: "/x402/settle" });
+      const result = await adapter.charge({ request: makePayment() });
+      assert.equal(result.ok, true);
+      assert.equal(upstream.requests[0]?.url, "/x402/settle");
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  test("returns ok: false when upstream answers 402 or 500", async () => {
+    const upstream = await startCapture((_req, res, index) => {
+      if (index === 0) {
+        sendJson(res, 402, { error: "PAYMENT_REQUIRED", price: "500 USD" });
+      } else {
+        sendJson(res, 500, { error: "SETTLEMENT_FAILED" });
+      }
+    });
+    try {
+      const adapter = new X402Adapter({ upstreamUrl: upstream.url });
+
+      const rejected = await adapter.charge({ request: makePayment() });
+      assert.equal(rejected.ok, false);
+      assert.equal(rejected.status, 402);
+      assert.deepEqual(rejected.body, { error: "PAYMENT_REQUIRED", price: "500 USD" });
+      assert.equal(rejected.paymentReceipt, undefined);
+
+      const serverError = await adapter.charge({ request: makePayment() });
+      assert.equal(serverError.ok, false);
+      assert.equal(serverError.status, 500);
+      assert.deepEqual(serverError.body, { error: "SETTLEMENT_FAILED" });
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  test("returns ok: false, status 0 when the connection is refused", async () => {
+    const adapter = new X402Adapter({ upstreamUrl: "http://127.0.0.1:1" });
+    const result = await adapter.charge({ request: makePayment() });
+    assert.equal(result.ok, false);
+    assert.equal(result.status, 0);
+  });
+
+  test("a throwing signer rejects the charge call (never reports ok)", async () => {
+    const adapter = new X402Adapter({
+      upstreamUrl: "http://127.0.0.1:1",
+      signer: () => {
+        throw new Error("wallet locked");
+      },
+    });
+    await assert.rejects(adapter.charge({ request: makePayment() }), /wallet locked/);
+  });
+});
+
+describe("parsePaymentChallenge", () => {
+  test("parses '<amount> <CURRENCY>' into minor units", () => {
+    assert.deepEqual(parsePaymentChallenge("500 USD"), {
+      header: "500 USD",
+      amount: { amount: 500, currency: "USD" },
+    });
+    assert.deepEqual(parsePaymentChallenge(" 2500 EUR "), {
+      header: " 2500 EUR ",
+      amount: { amount: 2500, currency: "EUR" },
+    });
+  });
+
+  test("keeps the raw header and omits amount when unparseable", () => {
+    assert.deepEqual(parsePaymentChallenge("pay up"), { header: "pay up" });
+    assert.deepEqual(parsePaymentChallenge("12.50 USD"), { header: "12.50 USD" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Guard + X402Adapter integration
+// ---------------------------------------------------------------------------
+
+const GUARD_RULES: PolicyRule[] = [
+  { id: "allow-acme-cloud", type: "merchant", mode: "allowlist", merchantIds: ["acme"], categories: ["cloud"] },
+  { id: "max-per-transaction", type: "spending_limit", maxPerTransaction: { amount: 2500, currency: "USD" } },
+  { id: "max-per-day", type: "spending_limit", maxPerWindow: { limit: { amount: 5000, currency: "USD" }, window: "day" } },
+];
+
+function postPay(url: string, body: unknown): Promise<Response> {
+  return fetch(`${url}/pay`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+describe("guard with X402Adapter", () => {
+  test("settles an allowed payment through the x402 adapter and audits the receipt", async () => {
+    const mock = createMockUpstream();
+    const mockUrl = await listen(mock);
+    const ledger = new InMemoryLedger();
+    const guard = createGuardServer({
+      rules: GUARD_RULES,
+      ledger,
+      upstreamUrl: mockUrl,
+      adapter: new X402Adapter({ upstreamUrl: mockUrl }),
+    });
+    const guardUrl = await listen(guard);
+    try {
+      const res = await postPay(guardUrl, makePayment());
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as {
+        decision: { outcome: string };
+        auditId: string;
+        upstream: { charged?: boolean; receiptId?: string };
+      };
+      assert.equal(body.decision.outcome, "allowed");
+      assert.equal(body.upstream.charged, true);
+      assert.match(body.upstream.receiptId ?? "", /^rcpt_/);
+
+      const entries = await ledger.list();
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0]?.id, body.auditId);
+      assert.equal(entries[0]?.upstreamOk, true);
+      assert.deepEqual(entries[0]?.upstream, body.upstream);
+    } finally {
+      guard.closeAllConnections();
+      mock.closeAllConnections();
+      await Promise.all([closeServer(guard), closeServer(mock)]);
+    }
+  });
+
+  test("failed x402 settlement sets upstreamOk: false and does not consume the rolling window", async () => {
+    // Settlement fails once with 402, then succeeds.
+    let failNext = true;
+    let receipts = 0;
+    const upstream = await startCapture((req, res) => {
+      if (failNext) {
+        failNext = false;
+        sendJson(res, 402, { error: "PAYMENT_REQUIRED", price: "2500 USD" });
+        return;
+      }
+      const receiptId = `rcpt_x402_${receipts}`;
+      receipts += 1;
+      sendJson(res, 200, { charged: true, receiptId });
+    });
+
+    const ledger = new InMemoryLedger();
+    const guard = createGuardServer({
+      rules: GUARD_RULES,
+      ledger,
+      upstreamUrl: upstream.url,
+      adapter: new X402Adapter({ upstreamUrl: upstream.url }),
+    });
+    const guardUrl = await listen(guard);
+    try {
+      const pay = (id: string, amount: number, key?: string) =>
+        postPay(guardUrl, {
+          ...makePayment({ id, amount: { amount, currency: "USD" } }),
+          ...(key !== undefined ? { idempotencyKey: key } : {}),
+        });
+
+      // First settlement fails at upstream -> 502, policy decision untouched.
+      const failed = await pay("f1", 2500, "fail-key");
+      assert.equal(failed.status, 502);
+      const failedBody = (await failed.json()) as {
+        decision: { outcome: string; code: string };
+        error?: string;
+      };
+      assert.equal(failedBody.decision.outcome, "allowed");
+      assert.equal(failedBody.decision.code, "ALLOWED");
+      assert.equal(failedBody.error, "UPSTREAM_ERROR");
+
+      // Replay of the failed entry stays 502 with the replay header.
+      const replay = await pay("f1", 2500, "fail-key");
+      assert.equal(replay.status, 502);
+      assert.equal(replay.headers.get("x-idempotent-replay"), "true");
+
+      // If the failed $25 charge had consumed budget, this second $25 would
+      // be blocked (7500 > 5000). It must be allowed.
+      assert.equal((await pay("s1", 2500)).status, 200);
+      assert.equal((await pay("s2", 2500)).status, 200);
+
+      // Window is exactly full at $50; one more cent is blocked without
+      // reaching the adapter.
+      const over = await pay("s3", 1);
+      assert.equal(over.status, 403);
+      assert.equal(((await over.json()) as { decision: { code: string } }).decision.code, "EXCEEDS_WINDOW_LIMIT");
+
+      // Audit entries: failed settlement recorded as allowed + upstreamOk false;
+      // successful settlements as upstreamOk true; blocked has neither.
+      const entries = await ledger.list();
+      const byRequest = new Map(entries.map((e) => [e.requestId, e]));
+      assert.equal(byRequest.get("f1")?.outcome, "allowed");
+      assert.equal(byRequest.get("f1")?.upstreamOk, false);
+      assert.equal(byRequest.get("s1")?.upstreamOk, true);
+      assert.equal(byRequest.get("s2")?.upstreamOk, true);
+      assert.equal(byRequest.get("s3")?.upstreamOk, undefined);
+
+      // Every settlement attempt carried the x402 payment authorization header;
+      // the blocked request never reached upstream (3 attempts total).
+      assert.equal(upstream.requests.length, 3);
+      for (const req of upstream.requests) {
+        assert.match(headerValue(req, "x-payment") ?? "", /^x402-demo /);
+        assert.match(headerValue(req, "x-payment-signature") ?? "", /^[0-9a-f]{32}$/);
+      }
+    } finally {
+      guard.closeAllConnections();
+      await closeServer(guard);
+      await upstream.close();
+    }
+  });
+});

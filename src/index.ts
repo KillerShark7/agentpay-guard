@@ -8,8 +8,11 @@
  * Ledger: PostgreSQL when DATABASE_URL is set (e.g.
  * `DATABASE_URL=postgres://localhost:5432/agentpay_guard npm start`),
  * otherwise in-memory.
+ *
+ * Payment adapter: PAYMENT_ADAPTER=http (default) or PAYMENT_ADAPTER=x402.
  */
 import type { Server } from "node:http";
+import { HttpChargeAdapter, X402Adapter, type PaymentAdapter } from "./adapter.js";
 import { InMemoryLedger, type AuditLog } from "./ledger.js";
 import { createMockUpstream } from "./mock-upstream.js";
 import { PgLedger } from "./pg-ledger.js";
@@ -110,10 +113,20 @@ function printCurls(): void {
   console.log("\n(Optional: GET /data on the mock upstream returns 402 Payment Required.)");
 }
 
+/** PAYMENT_ADAPTER=http (default) | x402 */
+function createAdapter(upstreamUrl: string): PaymentAdapter {
+  const choice = (process.env["PAYMENT_ADAPTER"] ?? "http").trim().toLowerCase();
+  if (choice === "http") return new HttpChargeAdapter(upstreamUrl);
+  if (choice === "x402") return new X402Adapter({ upstreamUrl });
+  throw new Error(`Unknown PAYMENT_ADAPTER "${choice}" (expected "http" or "x402").`);
+}
+
 async function main(): Promise<void> {
   const { ledger, close: closeLedger } = await createLedger();
+  const adapter = createAdapter(UPSTREAM_URL);
+  console.log(`[agentpay-guard] payment adapter: ${adapter.name}`);
   const upstream = createMockUpstream();
-  const guard = createGuardServer({ rules, ledger, upstreamUrl: UPSTREAM_URL });
+  const guard = createGuardServer({ rules, ledger, upstreamUrl: UPSTREAM_URL, adapter });
 
   await listen(upstream, UPSTREAM_PORT, "mock-upstream");
   await listen(guard, GUARD_PORT, "agentpay-guard");

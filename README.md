@@ -55,6 +55,7 @@ Requires Node.js 20+ and npm. No runtime dependencies.
 npm install
 npm start                     # boots mock upstream :4021 + guard :4020 and prints ready-to-run curls
 DATABASE_URL=postgres://localhost:5432/agentpay_guard npm start   # optional: persist the audit log in PostgreSQL 16
+PAYMENT_ADAPTER=x402 npm start    # optional: settle via the x402 adapter (default: http)
 npx tsx src/demo-agent.ts     # simulated agent: reads the 402 price, pays, retries, prints the audit table
 npm test                      # unit + integration tests (node:test, ephemeral ports)
 DATABASE_URL=postgres://localhost:5432/agentpay_guard npm test    # also runs the PgLedger tests against Postgres
@@ -62,6 +63,11 @@ npm run typecheck
 ```
 
 **Ledger:** without `DATABASE_URL` the guard uses `InMemoryLedger` (zero config, process lifetime only). With `DATABASE_URL` set it uses `PgLedger`, which runs an idempotent `init()` to create the `audit_entries` table and its indexes — including a partial unique index on `(agent_id, idempotency_key)` that rejects duplicate charges across processes — and closes its pool on `SIGINT`/`SIGTERM`.
+
+**Payment adapters:** settlement goes through a `PaymentAdapter` (`src/adapter.ts`); startup logs the active one as `[agentpay-guard] payment adapter: <name>`. Adapters never alter policy decisions — a non-2xx response or network error is simply `ok: false`, so the entry keeps `upstreamOk: false`, replays stay `502`, and the spend window is not consumed.
+
+- `PAYMENT_ADAPTER=http` (default) — `HttpChargeAdapter`: generic `POST {upstreamUrl}/charge` JSON call.
+- `PAYMENT_ADAPTER=x402` — `X402Adapter`: signs a payment authorization and POSTs it to the settlement path (`/charge`) with `X-Payment-Required` (when a 402 challenge is supplied) and `Idempotency-Key` (when present). Header names default to `X-Payment` / `X-Payment-Signature` and are configurable (`paymentHeaderName`, `signatureHeaderName`), as is the `signer` callback. Without a custom signer it uses an offline, deterministic **demo signer** — not real cryptography.
 
 `npm start` runs the stack with a demo ruleset:
 
@@ -94,6 +100,7 @@ curl -sS 'http://localhost:4020/audit?agentId=agent_001&limit=10'
 src/
   types.ts          shared types: PaymentRequest, PolicyRule, PolicyDecision, AuditEntry
   policy.ts         evaluatePolicy — pure, fail-closed rule engine
+  adapter.ts        PaymentAdapter interface, HttpChargeAdapter, X402Adapter (+ demo signer)
   ledger.ts         AuditLog interface + InMemoryLedger (idempotency lookup, queries)
   pg-ledger.ts      PgLedger — PostgreSQL-backed AuditLog (audit_entries table + indexes)
   server.ts         createGuardServer — POST /pay, GET /audit, GET /health
@@ -106,7 +113,7 @@ src/
 ## Limitations & roadmap to production
 
 - **Ledger persistence** — the default `InMemoryLedger` loses all audit data and idempotency keys on restart. Set `DATABASE_URL` to use `PgLedger` (PostgreSQL 16): `audit_entries` stores flat columns plus `jsonb` snapshots for `request`, `decision`, and `upstream`, and a partial unique index on `(agent_id, idempotency_key)` rejects duplicate charges with SQLSTATE 23505. Schema management is just `CREATE TABLE IF NOT EXISTS` inside `init()` — a real migration tool (e.g. `node-pg-migrate`) is still needed for schema evolution, and the server does not yet translate a unique-violation on concurrent inserts into an idempotent replay.
-- **Payment rails** — the only upstream adapter is a generic `POST {upstreamUrl}/charge` JSON call. Real Stripe and x402 / Agentic Commerce Protocol adapters (including responding to a `402` automatically when policy allows) are next.
+- **Payment rails** — two adapters ship today: `HttpChargeAdapter` (generic `POST /charge`) and `X402Adapter` (HTTP 402 negotiation/settlement headers with a pluggable signer; the bundled signer is a demo placeholder, so production needs a wallet-backed x402 signer and automatic 402 challenge negotiation). A Stripe / Agentic Commerce Protocol (ACP) adapter is next when needed — implement `PaymentAdapter` and pass it as `adapter` to `createGuardServer`.
 - **No authentication** — `/pay` and `/audit` are unauthenticated; production needs per-agent API keys or mTLS and per-agent rate limits.
 - **Static rules** — rules are hard-coded in `src/index.ts`; load them from a config file or database with versioning.
 - **Window approximation** — a rolling `month` is treated as 30 days.

@@ -4,6 +4,7 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
+import { HttpChargeAdapter, type PaymentAdapter } from "./adapter.js";
 import { evaluatePolicy } from "./policy.js";
 import { createAuditEntry, type AuditLog, type AuditQuery } from "./ledger.js";
 import type {
@@ -23,6 +24,11 @@ export interface GuardServerOptions {
   ledger: AuditLog;
   /** Base URL of the paid upstream API (we POST to `${upstreamUrl}/charge`). */
   upstreamUrl: string;
+  /**
+   * Payment rail used to settle allowed payments. Defaults to
+   * `new HttpChargeAdapter(upstreamUrl)` (generic `POST /charge`).
+   */
+  adapter?: PaymentAdapter;
 }
 
 const WINDOW_MS: Record<SpendWindow, number> = {
@@ -33,7 +39,6 @@ const WINDOW_MS: Record<SpendWindow, number> = {
 };
 
 const MAX_BODY_BYTES = 1_000_000;
-const UPSTREAM_TIMEOUT_MS = 10_000;
 
 class HttpError extends Error {
   constructor(
@@ -206,42 +211,11 @@ async function computeSpentInWindow(
   return totals;
 }
 
-// --- Upstream forwarding ----------------------------------------------------
-
-interface UpstreamResult {
-  ok: boolean;
-  body: unknown;
-}
-
-async function chargeUpstream(
-  upstreamUrl: string,
-  request: PaymentRequest,
-): Promise<UpstreamResult> {
-  const url = `${upstreamUrl.replace(/\/+$/, "")}/charge`;
-  try {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(request),
-      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-    });
-    const text = await response.text();
-    let body: unknown;
-    try {
-      body = text.length > 0 ? (JSON.parse(text) as unknown) : null;
-    } catch {
-      body = text;
-    }
-    return { ok: response.ok, body };
-  } catch (err) {
-    return { ok: false, body: { error: err instanceof Error ? err.message : String(err) } };
-  }
-}
-
 // --- Server factory ---------------------------------------------------------
 
 export function createGuardServer(options: GuardServerOptions): Server {
   const { rules, ledger, upstreamUrl } = options;
+  const adapter: PaymentAdapter = options.adapter ?? new HttpChargeAdapter(upstreamUrl);
 
   /**
    * Tracks in-flight payments by `${agentId}\0${idempotencyKey}` so two
@@ -300,23 +274,28 @@ export function createGuardServer(options: GuardServerOptions): Server {
       return;
     }
 
-    // Forward first so the audit entry captures the upstream receipt (or
-    // the error payload if forwarding failed). Blocked payments never reach
-    // upstream, so `upstream` is absent on them.
-    const upstream = await chargeUpstream(upstreamUrl, request);
-    const entry = createAuditEntry(request, decision, upstream.body, upstream.ok);
+    // Settle through the payment adapter first so the audit entry captures
+    // the upstream receipt (or the error payload if settlement failed).
+    // Blocked payments never reach the adapter, so `upstream` is absent.
+    // A failed settlement leaves the policy decision untouched: entry
+    // outcome stays "allowed" with upstreamOk: false.
+    const settlement = await adapter.charge({
+      request,
+      idempotencyKey: request.idempotencyKey,
+    });
+    const entry = createAuditEntry(request, decision, settlement.body, settlement.ok);
     await ledger.append(entry);
 
-    if (!upstream.ok) {
+    if (!settlement.ok) {
       sendJson(res, 502, {
         decision,
         auditId: entry.id,
         error: "UPSTREAM_ERROR",
-        upstream: upstream.body,
+        upstream: settlement.body,
       });
       return;
     }
-    sendJson(res, 200, { decision, auditId: entry.id, upstream: upstream.body });
+    sendJson(res, 200, { decision, auditId: entry.id, upstream: settlement.body });
   }
 
   async function handlePay(req: IncomingMessage, res: ServerResponse): Promise<void> {
