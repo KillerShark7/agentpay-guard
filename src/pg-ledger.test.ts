@@ -96,6 +96,78 @@ describe("PgLedger (PostgreSQL)", { skip: SKIP }, () => {
     await admin.end();
   });
 
+  test("finalizeEntry guards lifecycle transitions: stale failed finalization cannot downgrade a settled row", async () => {
+    // A pre-signing reservation (authState pending, settlementState none) is finalizable.
+    const reservation: AuditEntry = {
+      ...makeEntry({ id: "finalize-guard", createdAt: T0 }),
+      authState: "pending",
+      settlementState: "none",
+      fulfillmentState: "none",
+    };
+    await ledger.append(reservation);
+
+    const settled = await ledger.finalizeEntry("finalize-guard", {
+      upstream: { charged: true, receiptId: "rcpt_ok" },
+      upstreamOk: true,
+      authState: "signed",
+      settlementState: "settled",
+      fulfillmentState: "delivered",
+      paymentReceipt: "rcpt_ok",
+      paymentTxHash: "0xabc123",
+      upstreamStatus: 200,
+    });
+    assert.equal(settled.settlementState, "settled");
+    assert.equal(settled.fulfillmentState, "delivered");
+    assert.equal(settled.paymentReceipt, "rcpt_ok");
+    assert.equal(settled.paymentTxHash, "0xabc123");
+    assert.equal(settled.upstreamStatus, 200);
+
+    // A stale `failed` finalization is refused by the WHERE guard: the row
+    // stays settled and its current state is returned unchanged.
+    const stale = await ledger.finalizeEntry("finalize-guard", {
+      upstream: { error: "late failure" },
+      upstreamOk: false,
+      authState: "signed",
+      settlementState: "failed",
+      fulfillmentState: "none",
+      upstreamStatus: 500,
+    });
+    assert.equal(stale.settlementState, "settled");
+    assert.equal(stale.fulfillmentState, "delivered");
+    assert.deepEqual(stale.upstream, { charged: true, receiptId: "rcpt_ok" });
+    assert.equal(stale.upstreamStatus, 200);
+    assert.deepEqual(await ledger.findById("finalize-guard"), stale);
+
+    // `unknown` rows remain finalizable once the outcome is reconciled later.
+    const unknownReservation: AuditEntry = {
+      ...makeEntry({ id: "reconcile-guard", createdAt: T0 }),
+      authState: "pending",
+      settlementState: "none",
+      fulfillmentState: "none",
+    };
+    await ledger.append(unknownReservation);
+    const unknown = await ledger.finalizeEntry("reconcile-guard", {
+      upstream: { error: "socket hang up" },
+      upstreamOk: false,
+      authState: "signed",
+      settlementState: "unknown",
+      fulfillmentState: "none",
+      upstreamStatus: 0,
+    });
+    assert.equal(unknown.settlementState, "unknown");
+    const reconciled = await ledger.finalizeEntry("reconcile-guard", {
+      upstream: { charged: true, receiptId: "rcpt_late" },
+      upstreamOk: true,
+      authState: "signed",
+      settlementState: "settled",
+      fulfillmentState: "delivered",
+      paymentReceipt: "rcpt_late",
+      upstreamStatus: 200,
+    });
+    assert.equal(reconciled.settlementState, "settled");
+    assert.equal(reconciled.paymentReceipt, "rcpt_late");
+  });
+
   test("connects and queries with custom pool options (statement/connection timeouts)", async () => {
     assert.ok(DATABASE_URL !== undefined && DATABASE_URL !== "", "DATABASE_URL must be set");
     const configured = new PgLedger(DATABASE_URL, {
@@ -173,7 +245,15 @@ describe("PgLedger (PostgreSQL)", { skip: SKIP }, () => {
           [legacyTable],
         );
         const names = cols.rows.map((r) => r.column_name);
-        for (const col of ["auth_state", "settlement_state", "fulfillment_state"]) {
+        for (const col of [
+          "auth_state",
+          "settlement_state",
+          "fulfillment_state",
+          "intent_fingerprint",
+          "payment_receipt",
+          "payment_tx_hash",
+          "upstream_status",
+        ]) {
           assert.ok(names.includes(col), `missing migrated column ${col}`);
         }
 

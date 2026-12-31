@@ -87,6 +87,11 @@ interface PayBody {
   replayed?: boolean;
   error?: string;
   message?: string;
+  /** Machine-readable fields on unknown-settlement / conflict responses. */
+  code?: string;
+  budgetReserved?: boolean;
+  safeToResubmitPayment?: boolean;
+  nextAction?: string;
 }
 
 function postPay(url: string, body: unknown): Promise<Response> {
@@ -468,6 +473,12 @@ describe("POST /pay", () => {
       const first = await readJson<PayBody>(firstRes);
       assert.equal(first.error, "UPSTREAM_ERROR");
       assert.equal(first.replayed, undefined);
+      // Unreachable upstream (status 0) is ambiguous -> unknown settlement;
+      // the response carries explicit machine-readable safety fields.
+      assert.equal(first.code, "SETTLEMENT_UNKNOWN");
+      assert.equal(first.budgetReserved, true);
+      assert.equal(first.safeToResubmitPayment, false);
+      assert.equal(first.nextAction, "CHECK_PAYMENT_STATUS");
 
       const replayRes = await postPay(h.guardUrl, payment);
       assert.equal(replayRes.status, 502);
@@ -478,7 +489,21 @@ describe("POST /pay", () => {
       assert.equal(replay.auditId, first.auditId);
       assert.deepEqual(replay.decision, first.decision);
       assert.deepEqual(replay.upstream, first.upstream);
-      assert.deepEqual(Object.keys(replay).sort(), ["auditId", "decision", "error", "replayed", "upstream"]);
+      assert.deepEqual(Object.keys(replay).sort(), [
+        "auditId",
+        "budgetReserved",
+        "code",
+        "decision",
+        "error",
+        "nextAction",
+        "replayed",
+        "safeToResubmitPayment",
+        "upstream",
+      ]);
+      assert.equal(replay.code, "SETTLEMENT_UNKNOWN");
+      assert.equal(replay.budgetReserved, true);
+      assert.equal(replay.safeToResubmitPayment, false);
+      assert.equal(replay.nextAction, "CHECK_PAYMENT_STATUS");
 
       // Still a single entry — no re-charge was attempted.
       const entries = await h.ledger.list();
@@ -489,8 +514,9 @@ describe("POST /pay", () => {
     }
   });
 
-  test("a failed upstream charge does not consume the rolling day window", async () => {
-    // Upstream that fails the first /charge (500) and succeeds afterwards.
+  test("a definitively rejected (402) upstream charge does not consume the rolling day window", async () => {
+    // Upstream explicitly rejects the first /charge with 402 Payment Required
+    // (definitive non-execution: no funds moved) and succeeds afterwards.
     let failNext = true;
     let chargesServed = 0;
     const flakyUpstream = createServer((req, res) => {
@@ -498,8 +524,8 @@ describe("POST /pay", () => {
       req.on("end", () => {
         if (failNext) {
           failNext = false;
-          res.writeHead(500, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "TEMPORARY_FAILURE" }));
+          res.writeHead(402, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "PAYMENT_REQUIRED" }));
           return;
         }
         const receiptId = `rcpt_${chargesServed}`;
@@ -521,12 +547,16 @@ describe("POST /pay", () => {
           }),
         );
 
-      // Allowed by policy, but upstream fails -> 502, upstreamOk: false.
+      // Allowed by policy, but upstream rejects definitively -> 502, upstreamOk: false.
       const failed = await pay("f1", 2500, "fail-key");
       assert.equal(failed.status, 502);
       const failedBody = await readJson<PayBody>(failed);
       assert.equal(failedBody.decision?.outcome, "allowed");
       assert.equal(failedBody.error, "UPSTREAM_ERROR");
+      // Definitive non-execution: no unknown-settlement fields, budget released.
+      assert.equal(failedBody.code, undefined);
+      const failedEntry = (await h.ledger.list()).find((e) => e.requestId === "f1");
+      assert.equal(failedEntry?.settlementState, "failed");
 
       // If the failed $25 charge had consumed budget, the next $25 would be
       // blocked (7500 > 5000). It must be allowed.
@@ -698,7 +728,7 @@ describe("payment lifecycle states", () => {
     }
   });
 
-  test("a plain upstream 500 (no settlement evidence) is signed/failed/none and releases budget", async () => {
+  test("a receipt-less HTTP 500 is classified unknown and keeps the budget reserved (fail-closed)", async () => {
     const upstream = createServer((req, res) => {
       req.resume();
       req.on("end", () => {
@@ -711,18 +741,127 @@ describe("payment lifecycle states", () => {
     try {
       const res = await postPay(h.guardUrl, makePayment({ id: "req_500", amount: { amount: 2500, currency: "USD" } }));
       assert.equal(res.status, 502);
+      const body = await readJson<PayBody>(res);
+      assert.equal(body.error, "UPSTREAM_ERROR");
+      // Fresh unknown settlement: explicit machine-readable safety fields.
+      assert.equal(body.code, "SETTLEMENT_UNKNOWN");
+      assert.equal(body.budgetReserved, true);
+      assert.equal(body.safeToResubmitPayment, false);
+      assert.equal(body.nextAction, "CHECK_PAYMENT_STATUS");
+
       const entry = (await h.ledger.list())[0];
       assert.equal(entry?.authState, "signed");
-      assert.equal(entry?.settlementState, "failed");
+      assert.equal(entry?.settlementState, "unknown");
       assert.equal(entry?.fulfillmentState, "none");
       assert.equal(entry?.upstreamOk, false);
 
-      // Failed settlement released the reservation: two $25 payments still fit the $50 day.
-      const ok = (await postPay(h.guardUrl, makePayment({ id: "req_ok", amount: { amount: 2500, currency: "USD" } }))).status;
-      // (upstream 500s again -> 502, but the policy decision proves budget was available.)
-      assert.equal(ok, 502);
-      const body = await readJson<PayBody>(await postPay(h.guardUrl, makePayment({ id: "req_ok2", amount: { amount: 2500, currency: "USD" } })));
-      assert.equal(body.decision?.code, "ALLOWED");
+      // Budget is NOT released: the $25 unknown still counts. A second $25
+      // fills the $50 day exactly; one cent more is blocked by policy.
+      const second = await postPay(h.guardUrl, makePayment({ id: "req_500_2", amount: { amount: 2500, currency: "USD" } }));
+      assert.equal(second.status, 502);
+      assert.equal((await readJson<PayBody>(second)).decision?.code, "ALLOWED");
+
+      const over = await postPay(h.guardUrl, makePayment({ id: "req_500_over", amount: { amount: 1, currency: "USD" } }));
+      assert.equal(over.status, 403);
+      assert.equal((await readJson<PayBody>(over)).decision?.code, "EXCEEDS_WINDOW_LIMIT");
+    } finally {
+      await h.close();
+      upstream.closeAllConnections();
+      await closeServer(upstream);
+    }
+  });
+
+  test("receipt-less 502/503/504/422 are all classified unknown (ambiguous), never failed", async () => {
+    for (const status of [422, 502, 503, 504]) {
+      const upstream = createServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+          res.writeHead(status, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "AMBIGUOUS_FAILURE" }));
+        });
+      });
+      const upstreamUrl = await listen(upstream);
+      const h = await startHarness({ upstreamUrl });
+      try {
+        const res = await postPay(h.guardUrl, makePayment({ id: `req_${status}`, amount: { amount: 1000, currency: "USD" } }));
+        assert.equal(res.status, 502, `HTTP ${status} -> guard 502`);
+        const body = await readJson<PayBody>(res);
+        assert.equal(body.code, "SETTLEMENT_UNKNOWN", `HTTP ${status}`);
+        assert.equal(body.safeToResubmitPayment, false);
+        const entry = (await h.ledger.list())[0];
+        assert.equal(entry?.settlementState, "unknown", `HTTP ${status}`);
+        assert.equal(entry?.fulfillmentState, "none");
+        assert.equal(entry?.upstreamStatus, status, "raw upstream status is persisted");
+      } finally {
+        await h.close();
+        upstream.closeAllConnections();
+        await closeServer(upstream);
+      }
+    }
+  });
+
+  test("a definitive client-error rejection (402) is classified failed and releases the reservation", async () => {
+    let rejectNext = true;
+    const upstream = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        if (rejectNext) {
+          rejectNext = false;
+          res.writeHead(402, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "PAYMENT_REQUIRED" }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ charged: true, receiptId: "rcpt_after_402" }));
+      });
+    });
+    const upstreamUrl = await listen(upstream);
+    const h = await startHarness({ upstreamUrl });
+    try {
+      const rejected = await postPay(h.guardUrl, makePayment({ id: "req_402", amount: { amount: 2500, currency: "USD" } }));
+      assert.equal(rejected.status, 502);
+      const entry = (await h.ledger.list())[0];
+      assert.equal(entry?.settlementState, "failed");
+      assert.equal(entry?.fulfillmentState, "none");
+
+      // Released: two full $25 payments still fit the $50 day afterwards.
+      assert.equal((await postPay(h.guardUrl, makePayment({ id: "ok_1", amount: { amount: 2500, currency: "USD" } }))).status, 200);
+      assert.equal((await postPay(h.guardUrl, makePayment({ id: "ok_2", amount: { amount: 2500, currency: "USD" } }))).status, 200);
+      const over = await postPay(h.guardUrl, makePayment({ id: "ok_3", amount: { amount: 1, currency: "USD" } }));
+      assert.equal(over.status, 403);
+      assert.equal((await readJson<PayBody>(over)).decision?.code, "EXCEEDS_WINDOW_LIMIT");
+    } finally {
+      await h.close();
+      upstream.closeAllConnections();
+      await closeServer(upstream);
+    }
+  });
+
+  test("HTTP 202 Accepted is settlementState pending (not settled/delivered) and keeps the budget reserved", async () => {
+    const upstream = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(202, { "content-type": "application/json" });
+        res.end(JSON.stringify({ accepted: true, message: "settlement queued" }));
+      });
+    });
+    const upstreamUrl = await listen(upstream);
+    const h = await startHarness({ upstreamUrl });
+    try {
+      const res = await postPay(h.guardUrl, makePayment({ id: "req_202", amount: { amount: 2500, currency: "USD" } }));
+      assert.equal(res.status, 200);
+      const entry = (await h.ledger.list())[0];
+      assert.equal(entry?.outcome, "allowed");
+      assert.equal(entry?.authState, "signed");
+      assert.equal(entry?.settlementState, "pending", "202 must not be recorded as settled");
+      assert.equal(entry?.fulfillmentState, "none", "202 must not be recorded as delivered");
+      assert.equal(entry?.upstreamStatus, 202);
+
+      // Pending settlement counts toward budget: $25 + $25 fills the day; 1 cent is blocked.
+      assert.equal((await postPay(h.guardUrl, makePayment({ id: "req_202_b", amount: { amount: 2500, currency: "USD" } }))).status, 200);
+      const over = await postPay(h.guardUrl, makePayment({ id: "req_202_c", amount: { amount: 1, currency: "USD" } }));
+      assert.equal(over.status, 403);
+      assert.equal((await readJson<PayBody>(over)).decision?.code, "EXCEEDS_WINDOW_LIMIT");
     } finally {
       await h.close();
       upstream.closeAllConnections();
@@ -896,6 +1035,156 @@ describe("atomic budget reservation", () => {
         0,
         "no reservation may be left pending",
       );
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Idempotency intent fingerprint (same key, different intent -> 409)
+// ---------------------------------------------------------------------------
+
+describe("idempotency intent fingerprint", () => {
+  test("same key + same intent replays; same key + different amount or destination -> 409 IDEMPOTENCY_CONFLICT", async () => {
+    const h = await startHarness();
+    try {
+      const first = await postPay(h.guardUrl, makePayment({ id: "req_fp_1", idempotencyKey: "fp-key" }));
+      assert.equal(first.status, 200);
+      const firstBody = await readJson<PayBody>(first);
+
+      // Honest retry: same intent, different request id -> replay 200.
+      const retry = await postPay(
+        h.guardUrl,
+        makePayment({ id: "req_fp_1_retry", idempotencyKey: "fp-key" }),
+      );
+      assert.equal(retry.status, 200);
+      assert.equal(retry.headers.get("x-idempotent-replay"), "true");
+      const retryBody = await readJson<PayBody>(retry);
+      assert.equal(retryBody.replayed, true);
+      assert.equal(retryBody.auditId, firstBody.auditId);
+
+      // Same key, different amount -> 409.
+      const amountConflict = await postPay(
+        h.guardUrl,
+        makePayment({ id: "req_fp_2", idempotencyKey: "fp-key", amount: { amount: 2000, currency: "USD" } }),
+      );
+      assert.equal(amountConflict.status, 409);
+      const amountBody = await readJson<PayBody>(amountConflict);
+      assert.equal(amountBody.code, "IDEMPOTENCY_CONFLICT");
+      assert.equal(amountBody.safeToResubmitPayment, false);
+
+      // Same key, different destination merchant -> 409.
+      const merchantConflict = await postPay(
+        h.guardUrl,
+        makePayment({
+          id: "req_fp_3",
+          idempotencyKey: "fp-key",
+          merchant: { id: "other-shop", name: "Other Shop" },
+        }),
+      );
+      assert.equal(merchantConflict.status, 409);
+      assert.equal((await readJson<PayBody>(merchantConflict)).code, "IDEMPOTENCY_CONFLICT");
+
+      // Same key, different description -> 409 (description is part of the intent).
+      const descriptionConflict = await postPay(
+        h.guardUrl,
+        makePayment({ id: "req_fp_4", idempotencyKey: "fp-key", description: "something else" }),
+      );
+      assert.equal(descriptionConflict.status, 409);
+
+      // No extra ledger rows; the original entry is untouched.
+      const entries = await h.ledger.list();
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0]?.id, firstBody.auditId);
+      assert.equal(typeof entries[0]?.intentFingerprint, "string");
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("a conflicted key is refused even when the original outcome was blocked", async () => {
+    const h = await startHarness();
+    try {
+      const blocked = await postPay(
+        h.guardUrl,
+        makePayment({ id: "req_c_blocked", idempotencyKey: "conflict-blocked", amount: { amount: 3000, currency: "USD" } }),
+      );
+      assert.equal(blocked.status, 403);
+
+      // Same key, different (smaller, otherwise payable) amount -> 409, not a replay of the 403.
+      const conflict = await postPay(
+        h.guardUrl,
+        makePayment({ id: "req_c_blocked2", idempotencyKey: "conflict-blocked", amount: { amount: 100, currency: "USD" } }),
+      );
+      assert.equal(conflict.status, 409);
+      assert.equal((await readJson<PayBody>(conflict)).code, "IDEMPOTENCY_CONFLICT");
+
+      // Same key, same intent -> replays the stored 403.
+      const replay = await postPay(
+        h.guardUrl,
+        makePayment({ id: "req_c_blocked_retry", idempotencyKey: "conflict-blocked", amount: { amount: 3000, currency: "USD" } }),
+      );
+      assert.equal(replay.status, 403);
+      assert.equal(replay.headers.get("x-idempotent-replay"), "true");
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Aged unresolved exposures keep reducing available budget
+// ---------------------------------------------------------------------------
+
+describe("aged unresolved exposures", () => {
+  test("an unknown payment older than the rolling-window cutoff still reduces available budget", async () => {
+    const h = await startHarness(); // rules: $25 per-tx, $50 per day
+    try {
+      const twoMonthsAgo = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString();
+      const oldAmount = { amount: 2500, currency: "USD" };
+      const oldRequest = makePayment({ id: "req_old_unknown", amount: oldAmount, createdAt: twoMonthsAgo });
+      const oldEntry: AuditEntry = {
+        id: "aged-unknown-entry",
+        requestId: oldRequest.id,
+        agentId: oldRequest.agentId,
+        merchantId: oldRequest.merchant.id,
+        amount: oldAmount,
+        outcome: "allowed",
+        ruleId: null,
+        code: "ALLOWED",
+        request: oldRequest,
+        decision: {
+          outcome: "allowed",
+          ruleId: null,
+          code: "ALLOWED",
+          reason: "aged unknown test entry",
+          requestId: oldRequest.id,
+          evaluatedAt: twoMonthsAgo,
+        },
+        upstreamOk: false,
+        authState: "signed",
+        settlementState: "unknown",
+        fulfillmentState: "none",
+        createdAt: twoMonthsAgo,
+      };
+      await h.ledger.append(oldEntry);
+
+      // The 60-day-old unknown lies outside the 30-day month window, but it
+      // must still count: a new $25 fits exactly alongside it (2500 + 2500 = 5000)...
+      const ok = await postPay(
+        h.guardUrl,
+        makePayment({ id: "req_today_1", amount: { amount: 2500, currency: "USD" } }),
+      );
+      assert.equal(ok.status, 200);
+      // ...and one cent more is blocked (5001 > 5000). If the old unknown had
+      // aged out, only 2500 would be used and this would be allowed.
+      const over = await postPay(
+        h.guardUrl,
+        makePayment({ id: "req_today_2", amount: { amount: 1, currency: "USD" } }),
+      );
+      assert.equal(over.status, 403);
+      assert.equal((await readJson<PayBody>(over)).decision?.code, "EXCEEDS_WINDOW_LIMIT");
     } finally {
       await h.close();
     }

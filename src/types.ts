@@ -188,6 +188,19 @@ export interface AuditEntry {
   settlementState?: SettlementState;
   /** Fulfillment lifecycle state; `"error_after_settlement"` marks "paid but failed". */
   fulfillmentState?: FulfillmentState;
+  /**
+   * SHA-256 of the normalized payment intent (agent, amount, currency,
+   * merchant id/category, description). Idempotency keys are bound to it: a
+   * replay with the same key but a different fingerprint is refused with
+   * `409 IDEMPOTENCY_CONFLICT`. Absent on legacy rows.
+   */
+  intentFingerprint?: string;
+  /** Settlement evidence extracted from upstream headers/body (e.g. `X-Payment-Receipt`). */
+  paymentReceipt?: string;
+  /** Settlement transaction hash extracted from upstream headers/body (e.g. `X-Payment-Tx`). */
+  paymentTxHash?: string;
+  /** HTTP status returned by upstream for the settlement attempt (0 = no response). */
+  upstreamStatus?: number;
   /** When the entry was written (ISO 8601). */
   createdAt: string;
 }

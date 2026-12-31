@@ -168,12 +168,17 @@ interface RowSummary {
   idempotency_key: string | null;
   code: string;
   receipt: string | null;
+  payment_receipt: string | null;
+  payment_tx_hash: string | null;
+  upstream_status: number | null;
+  intent_fingerprint: string | null;
 }
 
 async function rowFor(requestId: string): Promise<RowSummary | undefined> {
   const result = await admin.query<RowSummary>(
     `SELECT outcome, auth_state, settlement_state, fulfillment_state, upstream_ok,
-            idempotency_key, decision->>'code' AS code, upstream->>'receiptId' AS receipt
+            idempotency_key, decision->>'code' AS code, upstream->>'receiptId' AS receipt,
+            payment_receipt, payment_tx_hash, upstream_status, intent_fingerprint
      FROM ${TABLE}
      WHERE request->>'id' = $1`,
     [requestId],
@@ -442,6 +447,99 @@ describe("x402 safety + lifecycle + budget reservation (PostgreSQL)", { skip: SK
     } finally {
       await guardA.stop();
       await guardB.stop();
+    }
+  });
+
+  test("header-only X-Payment-Receipt / X-Payment-Tx evidence is persisted in PostgreSQL", async () => {
+    respond = (payment) => {
+      if (payment.id === "req_hdr_receipt") {
+        // Receipt evidence ONLY in the header (no receiptId in the body).
+        return {
+          status: 500,
+          body: { error: "UPSTREAM_INTERNAL" },
+          headers: { "x-payment-receipt": "rcpt_hdr_only" },
+        };
+      }
+      if (payment.id === "req_hdr_tx") {
+        // Tx-hash evidence ONLY in the header.
+        return {
+          status: 503,
+          body: { error: "UPSTREAM_UNAVAILABLE" },
+          headers: { "x-payment-tx": "0xhash_hdr_only" },
+        };
+      }
+      return defaultRespond(payment);
+    };
+    const guard = await startGuard();
+    try {
+      const receiptRes = await postPay(guard.url, makePayment({ id: "req_hdr_receipt", amount: 1000 }));
+      assert.equal(receiptRes.status, 502);
+      const txRes = await postPay(guard.url, makePayment({ id: "req_hdr_tx", amount: 1000 }));
+      assert.equal(txRes.status, 502);
+
+      const receiptRow = await rowFor("req_hdr_receipt");
+      assert.equal(receiptRow?.settlement_state, "settled");
+      assert.equal(receiptRow?.fulfillment_state, "error_after_settlement");
+      assert.equal(receiptRow?.upstream_status, 500);
+      assert.equal(receiptRow?.payment_receipt, "rcpt_hdr_only");
+      assert.equal(receiptRow?.payment_tx_hash, null);
+
+      const txRow = await rowFor("req_hdr_tx");
+      assert.equal(txRow?.settlement_state, "settled");
+      assert.equal(txRow?.fulfillment_state, "error_after_settlement");
+      assert.equal(txRow?.upstream_status, 503);
+      assert.equal(txRow?.payment_tx_hash, "0xhash_hdr_only");
+      assert.equal(txRow?.payment_receipt, null);
+
+      // The evidence also comes back through the ledger read path / GET /audit.
+      const audit = (await (await fetch(`${guard.url}/audit?agentId=${AGENT}`)).json()) as AuditEntry[];
+      const byRequest = new Map(audit.map((e) => [e.requestId, e]));
+      assert.equal(byRequest.get("req_hdr_receipt")?.paymentReceipt, "rcpt_hdr_only");
+      assert.equal(byRequest.get("req_hdr_receipt")?.upstreamStatus, 500);
+      assert.equal(byRequest.get("req_hdr_tx")?.paymentTxHash, "0xhash_hdr_only");
+      assert.equal(byRequest.get("req_hdr_tx")?.upstreamStatus, 503);
+    } finally {
+      await guard.stop();
+    }
+  });
+
+  test("an unknown payment older than the rolling-window cutoff still reduces available budget (PostgreSQL)", async () => {
+    const sixtyDaysAgo = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString();
+    const aged = makePayment({ id: "req_aged_unknown", amount: 2500 });
+    await admin.query(
+      `INSERT INTO ${TABLE}
+         (id, created_at, agent_id, merchant_id, outcome, request, decision,
+          upstream_ok, auth_state, settlement_state, fulfillment_state)
+       VALUES ($1, $2, $3, $4, 'allowed', $5, $6, false, 'signed', 'unknown', 'none')`,
+      [
+        "aged-unknown-pg",
+        sixtyDaysAgo,
+        aged.agentId,
+        aged.merchant.id,
+        JSON.stringify(aged),
+        JSON.stringify({
+          outcome: "allowed",
+          ruleId: null,
+          code: "ALLOWED",
+          reason: "aged unknown fixture",
+          requestId: aged.id,
+          evaluatedAt: sixtyDaysAgo,
+        }),
+      ],
+    );
+
+    const guard = await startGuard();
+    try {
+      // Today's $25 fits exactly alongside the 60-day-old unknown (2500 + 2500 = 5000)...
+      const ok = await postPay(guard.url, makePayment({ id: "req_today_ok", amount: 2500 }));
+      assert.equal(ok.status, 200);
+      // ...and one cent more is blocked. If the old unknown had aged out of the
+      // 30-day window, only 2500 would be used and this would be allowed.
+      const over = await postPay(guard.url, makePayment({ id: "req_today_over", amount: 1 }));
+      assert.equal(over.status, 403);
+      assert.equal(((await over.json()) as PayBody).decision?.code, "EXCEEDS_WINDOW_LIMIT");
+    } finally {
+      await guard.stop();
     }
   });
 });

@@ -258,6 +258,16 @@ export interface AdapterChargeResult {
   paymentReceipt?: string;
   /** Settlement transaction hash, from the X-Payment-Tx header or the body. */
   paymentTxHash?: string;
+  /**
+   * True ONLY when the adapter can prove the payment was not executed
+   * (e.g. it refused to sign before contacting upstream). Ambiguous failures
+   * — receipt-less 5xx/422 responses, network errors, timeouts — must leave
+   * this unset so the guard records `settlementState: "unknown"` and keeps
+   * the budget reserved. Without this flag, a non-2xx status is only treated
+   * as a definitive non-execution when it is an explicit client-error
+   * rejection (400/401/402/403/404/405/413/415/429).
+   */
+  nonSettlementProof?: boolean;
 }
 
 /** A payment rail the guard can settle through. */
@@ -460,6 +470,7 @@ export class X402Adapter implements PaymentAdapter {
         return {
           ok: false,
           status: 0,
+          nonSettlementProof: true, // refused before signing: nothing was sent upstream
           body: {
             error: "CHALLENGE_DRIFT",
             message:

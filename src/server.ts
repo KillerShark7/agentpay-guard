@@ -14,6 +14,7 @@ import {
 } from "./adapter.js";
 import { evaluatePolicy } from "./policy.js";
 import {
+  computeIntentFingerprint,
   createAuditEntry,
   isUniqueViolationError,
   type AuditLifecycle,
@@ -46,12 +47,15 @@ export interface GuardServerOptions {
   /**
    * When true, an `X-Payment-Required` challenge sent on `POST /pay` must
    * match the request amount exactly (CHALLENGE_AMOUNT_MISMATCH otherwise).
-   * Default false: only the challenge currency is enforced.
+   * Default false here; `src/index.ts` (`npm start`) defaults it to true.
+   * When true AND the x402 adapter is active, the challenge header itself
+   * becomes required (CHALLENGE_REQUIRED).
    */
   strictChallengeAmount?: boolean;
   /**
    * Optional allowlist of x402 destination addresses. When configured, an
-   * `X-Payment-Required` challenge must pin a `payTo` in this list (exact
+   * `X-Payment-Required` challenge MUST be present (CHALLENGE_REQUIRED if
+   * the header is missing) and MUST pin a `payTo` in this list (exact
    * match) or the payment is blocked with `CHALLENGE_PAY_TO_NOT_ALLOWED`;
    * a challenge without `payTo` also fails closed.
    */
@@ -104,17 +108,44 @@ const PENDING_POLL_INTERVAL_MS = 25;
 const PENDING_WAIT_TIMEOUT_MS = 5_000;
 
 /**
+ * HTTP statuses that definitively prove the upstream rejected the request
+ * WITHOUT executing it (no settlement occurred) — the only statuses that may
+ * release budget. 408, 422, and every 5xx are deliberately absent: those (and
+ * socket errors/timeouts) are AMBIGUOUS — the payment may have executed
+ * before the error — and map to `unknown`, which keeps the budget reserved.
+ */
+const DEFINITIVE_NON_EXECUTION_STATUSES: ReadonlySet<number> = new Set([
+  400, 401, 402, 403, 404, 405, 413, 415, 429,
+]);
+
+/** Machine-readable fields attached to any `unknown` settlement response/replay. */
+const UNKNOWN_SETTLEMENT_FIELDS = {
+  code: "SETTLEMENT_UNKNOWN",
+  budgetReserved: true,
+  safeToResubmitPayment: false,
+  nextAction: "CHECK_PAYMENT_STATUS",
+} as const;
+
+/**
  * Maps an adapter settlement result to the three lifecycle states:
- * - 2xx → settled + delivered;
+ * - 2xx → settled + delivered, EXCEPT HTTP 202 (accepted, not confirmed) →
+ *   `settlementState: "pending"`, `fulfillmentState: "none"` — budget stays
+ *   reserved;
  * - non-2xx WITH settlement evidence (receipt or tx hash in the response) →
  *   settled + `error_after_settlement` ("paid but failed" — the budget stays
  *   consumed because funds moved);
- * - network error / timeout (status 0) → `unknown` (fail-closed: budget stays
- *   reserved until reconciled);
- * - explicit non-2xx with no settlement evidence → `failed` (reservation released).
+ * - definitively proven non-execution — adapter `nonSettlementProof`, or an
+ *   explicit client-error rejection such as 402/403/404/429 → `failed`
+ *   (the reservation is released);
+ * - EVERYTHING ELSE — receipt-less 422, 408, 500/502/503/504, network
+ *   errors and socket timeouts (status 0) — is ambiguous → `unknown`
+ *   (never release budget on uncertainty: the payment may have executed).
  */
 function lifecycleForSettlement(settlement: AdapterChargeResult): AuditLifecycle {
   if (settlement.ok) {
+    if (settlement.status === 202) {
+      return { authState: "signed", settlementState: "pending", fulfillmentState: "none" };
+    }
     return { authState: "signed", settlementState: "settled", fulfillmentState: "delivered" };
   }
   if (settlement.paymentReceipt !== undefined || settlement.paymentTxHash !== undefined) {
@@ -124,10 +155,13 @@ function lifecycleForSettlement(settlement: AdapterChargeResult): AuditLifecycle
       fulfillmentState: "error_after_settlement",
     };
   }
-  if (settlement.status === 0) {
-    return { authState: "signed", settlementState: "unknown", fulfillmentState: "none" };
+  if (
+    settlement.nonSettlementProof === true ||
+    DEFINITIVE_NON_EXECUTION_STATUSES.has(settlement.status)
+  ) {
+    return { authState: "signed", settlementState: "failed", fulfillmentState: "none" };
   }
-  return { authState: "signed", settlementState: "failed", fulfillmentState: "none" };
+  return { authState: "signed", settlementState: "unknown", fulfillmentState: "none" };
 }
 
 class HttpError extends Error {
@@ -296,6 +330,10 @@ export function createGuardServer(options: GuardServerOptions): Server {
    */
   function sendReplay(res: ServerResponse, entry: AuditEntry): void {
     if (entry.decision.outcome === "allowed" && entry.upstreamOk === false) {
+      // Unknown-outcome replays carry explicit machine-readable safety fields
+      // so callers know the budget is still reserved and must not resubmit.
+      const unknownFields =
+        entry.settlementState === "unknown" ? UNKNOWN_SETTLEMENT_FIELDS : {};
       sendJson(
         res,
         502,
@@ -304,6 +342,7 @@ export function createGuardServer(options: GuardServerOptions): Server {
           auditId: entry.id,
           error: "UPSTREAM_ERROR",
           upstream: entry.upstream,
+          ...unknownFields,
           replayed: true,
         },
         { "x-idempotent-replay": "true" },
@@ -350,22 +389,51 @@ export function createGuardServer(options: GuardServerOptions): Server {
   }
 
   /**
-   * Replays a cached entry. If the entry is still a `pending` reservation
-   * (another request — possibly in another process — is mid-settlement),
-   * polls the ledger until it finalizes, then replays the final entry.
-   * Answers 409 PAYMENT_IN_PROGRESS if it does not finalize within the wait
-   * budget.
+   * Legacy rows written before fingerprints were persisted cannot be
+   * verified against an intent; they replay as before. Every new entry
+   * carries `intentFingerprint`, so a key reused with a different intent is
+   * refused.
    */
-  async function replayWhenFinal(res: ServerResponse, initial: AuditEntry): Promise<void> {
+  function fingerprintsMatch(entry: AuditEntry, expected: string): boolean {
+    return entry.intentFingerprint === undefined || entry.intentFingerprint === expected;
+  }
+
+  function sendIdempotencyConflict(res: ServerResponse): void {
+    sendJson(res, 409, {
+      code: "IDEMPOTENCY_CONFLICT",
+      safeToResubmitPayment: false,
+      message:
+        "This idempotency key was already used with a different payment intent (amount, destination, or description).",
+    });
+  }
+
+  /**
+   * Replays a cached entry. First verifies the idempotency key belongs to the
+   * same payment intent (`expectedFingerprint`) — same key + different intent
+   * answers 409 IDEMPOTENCY_CONFLICT. If the entry is still an in-flight
+   * pre-signing reservation (`authState: "pending"` — another request,
+   * possibly in another process, is mid-settlement), polls the ledger until
+   * it finalizes, re-verifies the fingerprint, then replays the final entry.
+   * Answers 409 PAYMENT_IN_PROGRESS if it does not finalize in time.
+   */
+  async function replayWhenFinal(
+    res: ServerResponse,
+    initial: AuditEntry,
+    expectedFingerprint: string,
+  ): Promise<void> {
+    if (!fingerprintsMatch(initial, expectedFingerprint)) {
+      sendIdempotencyConflict(res);
+      return;
+    }
     let entry: AuditEntry | null = initial;
-    if (initial.settlementState === "pending") {
+    if (initial.authState === "pending") {
       const key = initial.request.idempotencyKey;
       const deadline = Date.now() + PENDING_WAIT_TIMEOUT_MS;
       entry = null;
       if (key !== undefined) {
         for (;;) {
           const fresh = await ledger.findByIdempotencyKey(initial.agentId, key);
-          if (fresh === null || fresh.settlementState !== "pending") {
+          if (fresh === null || fresh.authState !== "pending") {
             entry = fresh;
             break;
           }
@@ -378,6 +446,10 @@ export function createGuardServer(options: GuardServerOptions): Server {
           error: "PAYMENT_IN_PROGRESS",
           message: "An identical payment is still settling; retry shortly.",
         });
+        return;
+      }
+      if (!fingerprintsMatch(entry, expectedFingerprint)) {
+        sendIdempotencyConflict(res);
         return;
       }
     }
@@ -398,9 +470,9 @@ export function createGuardServer(options: GuardServerOptions): Server {
     const entry = createAuditEntry(request, decision);
     const winner = await appendOrFindWinner(request, entry);
     if (winner !== null) {
-      // Another process recorded this idempotency key first; replay its
-      // decision instead of writing a duplicate.
-      await replayWhenFinal(res, winner);
+      // Another request recorded this idempotency key first; replay its
+      // decision (unless the key was reused for a different intent).
+      await replayWhenFinal(res, winner, computeIntentFingerprint(request));
       return;
     }
     sendJson(res, 403, { decision, auditId: entry.id });
@@ -412,6 +484,7 @@ export function createGuardServer(options: GuardServerOptions): Server {
     challengeHeader?: string,
   ): Promise<void> {
     const now = new Date().toISOString();
+    const intentFingerprint = computeIntentFingerprint(request);
 
     // 0. Challenge verification (quote check): when the caller forwarded the
     // upstream's X-Payment-Required header from a 402, verify it against the
@@ -419,7 +492,29 @@ export function createGuardServer(options: GuardServerOptions): Server {
     // configured, and capture the deterministic challengeHash. Anything
     // ambiguous fails closed BEFORE policy evaluation, budget reservation,
     // or signing. X402Adapter re-verifies the hash immediately before signing.
+    //
+    // Fail closed when a challenge header is REQUIRED but missing:
+    //  - allowedPayTo is configured (omitting the header would otherwise
+    //    bypass the destination allowlist entirely), or
+    //  - the x402 adapter is used in strict mode (strictChallengeAmount).
+    const challengeRequired =
+      allowedPayTo !== undefined || (adapter.name === "x402" && strictChallengeAmount);
     let paymentChallenge: PaymentChallenge | undefined;
+    if (challengeHeader === undefined && challengeRequired) {
+      const challengeDecision: PolicyDecision = {
+        outcome: "blocked",
+        ruleId: null,
+        code: "CHALLENGE_REQUIRED",
+        reason:
+          allowedPayTo !== undefined
+            ? "X-Payment-Required challenge header is required when allowedPayTo is configured."
+            : "X-Payment-Required challenge header is required for x402 settlement in strict mode.",
+        requestId: request.id,
+        evaluatedAt: now,
+      };
+      await recordBlockedAndRespond(request, challengeDecision, res);
+      return;
+    }
     if (challengeHeader !== undefined) {
       const checked = checkPaymentChallenge(challengeHeader, request.amount, {
         strictAmount: strictChallengeAmount,
@@ -444,8 +539,10 @@ export function createGuardServer(options: GuardServerOptions): Server {
     // The ledger serializes this per agent (PgLedger: transaction +
     // advisory lock), so two concurrent payments cannot both pass the same
     // rolling-window limit. `plan` returns a blocked entry (403) or an
-    // allowed entry in `settlementState: "pending"` — the reservation, which
-    // counts toward the window until `finalizeEntry` settles or releases it.
+    // allowed PRE-SIGNING RESERVATION: `authState: "pending"`,
+    // `settlementState: "none"` — nothing has been signed or sent yet. It
+    // counts against the budget (pending-auth reservations are outstanding
+    // exposures) until `finalizeEntry` records the settlement outcome.
     let decision: PolicyDecision | undefined;
     let admitted: AuditEntry;
     try {
@@ -458,20 +555,20 @@ export function createGuardServer(options: GuardServerOptions): Server {
           decision = d;
           if (d.outcome === "blocked") return createAuditEntry(request, d);
           return createAuditEntry(request, d, undefined, undefined, {
-            authState: "signed",
-            settlementState: "pending",
+            authState: "pending",
+            settlementState: "none",
             fulfillmentState: "none",
           });
         },
       });
     } catch (err) {
       // Lost an idempotency race inside the reservation transaction: replay
-      // the winner's entry (waiting for it to finalize if still pending).
+      // the winner's entry (409 if the key was reused for a different intent).
       const key = request.idempotencyKey;
       if (key !== undefined && isUniqueViolationError(err)) {
         const winner = await ledger.findByIdempotencyKey(request.agentId, key);
         if (winner !== null) {
-          await replayWhenFinal(res, winner);
+          await replayWhenFinal(res, winner, intentFingerprint);
           return;
         }
       }
@@ -495,20 +592,27 @@ export function createGuardServer(options: GuardServerOptions): Server {
       ...(paymentChallenge !== undefined ? { paymentChallenge } : {}),
     });
 
-    // 3. Finalize the reservation: settled+delivered, settled+error after
-    // settlement ("paid but failed"), unknown, or failed (releases budget).
+    // 3. Finalize the reservation with its lifecycle states and evidence
+    // (receipt / tx hash / upstream HTTP status). Ambiguous outcomes stay
+    // `unknown` and keep the budget reserved.
     const finalized = await ledger.finalizeEntry(admitted.id, {
       upstream: settlement.body,
       upstreamOk: settlement.ok,
+      paymentReceipt: settlement.paymentReceipt,
+      paymentTxHash: settlement.paymentTxHash,
+      upstreamStatus: settlement.status,
       ...lifecycleForSettlement(settlement),
     });
 
     if (!settlement.ok) {
+      const unknownFields =
+        finalized.settlementState === "unknown" ? UNKNOWN_SETTLEMENT_FIELDS : {};
       sendJson(res, 502, {
         decision,
         auditId: finalized.id,
         error: "UPSTREAM_ERROR",
         upstream: settlement.body,
+        ...unknownFields,
       });
       return;
     }
@@ -532,11 +636,14 @@ export function createGuardServer(options: GuardServerOptions): Server {
           : rawChallenge;
 
     // 1. Idempotent replay: return the cached audit entry, never re-charge.
-    // A pending reservation is waited on until it finalizes (see replayWhenFinal).
+    // The key is bound to the payment intent fingerprint: replaying with a
+    // different intent answers 409 IDEMPOTENCY_CONFLICT. A pending
+    // reservation is waited on until it finalizes (see replayWhenFinal).
     if (key !== undefined && flightKey !== null) {
+      const intentFingerprint = computeIntentFingerprint(request);
       const existing = await ledger.findByIdempotencyKey(request.agentId, key);
       if (existing !== null) {
-        await replayWhenFinal(res, existing);
+        await replayWhenFinal(res, existing, intentFingerprint);
         return;
       }
       // Another identical request is mid-flight: wait for it, then replay.
@@ -545,7 +652,7 @@ export function createGuardServer(options: GuardServerOptions): Server {
         await pending;
         const settled = await ledger.findByIdempotencyKey(request.agentId, key);
         if (settled !== null) {
-          await replayWhenFinal(res, settled);
+          await replayWhenFinal(res, settled, intentFingerprint);
           return;
         }
         // The in-flight request never produced an entry (unexpected); fall

@@ -106,7 +106,9 @@ function createUpstream(): Server {
         const id = payment.id ?? "unknown";
         chargeRequestIds.push(id);
         if (id === "req_failed") {
-          sendJson(res, 500, { error: "UPSTREAM_DOWN" });
+          // 402 Payment Required = definitive non-execution (no funds moved):
+          // the only kind of receipt-less failure that releases the budget.
+          sendJson(res, 402, { error: "PAYMENT_REQUIRED" });
           return;
         }
         sendJson(res, 200, { charged: true, receiptId: `rcpt_${id}` });
@@ -188,8 +190,8 @@ describe("rolling window + restart persistence (PostgreSQL)", { skip: SKIP }, ()
       assert.equal(settled1Body.upstream?.receiptId, "rcpt_req_settled_1");
       auditIds["settled-1"] = settled1Body.auditId ?? "";
 
-      // 2) Allowed by policy, upstream fails (500) -> 502, MUST NOT consume
-      //    window (otherwise used would be 2000 + 2500 = 4500).
+      // 2) Allowed by policy, upstream rejects definitively (402) -> 502,
+      //    MUST NOT consume window (otherwise used would be 2000 + 2500 = 4500).
       const failed = await postPay(
         first.url,
         makePayment({ id: "req_failed", amount: 2500, idempotencyKey: "failed-1" }),
@@ -198,7 +200,7 @@ describe("rolling window + restart persistence (PostgreSQL)", { skip: SKIP }, ()
       const failedBody = (await failed.json()) as PayBody;
       assert.equal(failedBody.decision?.outcome, "allowed");
       assert.equal(failedBody.error, "UPSTREAM_ERROR");
-      assert.equal(failedBody.upstream?.error, "UPSTREAM_DOWN");
+      assert.equal(failedBody.upstream?.error, "PAYMENT_REQUIRED");
       auditIds["failed-1"] = failedBody.auditId ?? "";
       failedUpstreamPayload = failedBody.upstream;
 

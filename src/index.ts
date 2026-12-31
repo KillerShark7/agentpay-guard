@@ -19,6 +19,7 @@
  *   DATABASE_STATEMENT_TIMEOUT_MS     PostgreSQL statement_timeout
  *   DATABASE_CONNECTION_TIMEOUT_MS    pool connectionTimeoutMillis
  *   X402_ALLOWED_PAY_TO               comma-separated payTo allowlist for 402 challenges
+ *   STRICT_CHALLENGE_AMOUNT           "false" to disable strict challenge amounts (default true)
  */
 import type { Server } from "node:http";
 import { HttpChargeAdapter, X402Adapter, type PaymentAdapter } from "./adapter.js";
@@ -194,12 +195,18 @@ async function main(): Promise<void> {
   if (allowedPayTo.length > 0) {
     console.log(`[agentpay-guard] x402 allowedPayTo: ${allowedPayTo.length} address(es) pinned`);
   }
+  // Strict challenge amounts by default: the challenge amount must equal the
+  // request amount. Opt out with STRICT_CHALLENGE_AMOUNT=false.
+  const strictChallengeAmount =
+    (process.env["STRICT_CHALLENGE_AMOUNT"] ?? "true").trim().toLowerCase() !== "false";
+  console.log(`[agentpay-guard] strictChallengeAmount: ${strictChallengeAmount}`);
   const upstream = createMockUpstream();
   const guard = createGuardServer({
     rules,
     ledger,
     upstreamUrl: UPSTREAM_URL,
     adapter,
+    strictChallengeAmount,
     ...(auditAuthEnabled ? { authToken } : {}),
     ...(payAuthEnabled ? { payAuthToken } : {}),
     ...(allowedPayTo.length > 0 ? { allowedPayTo } : {}),

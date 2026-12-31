@@ -35,7 +35,11 @@ const COLUMNS = `
   upstream,
   auth_state,
   settlement_state,
-  fulfillment_state
+  fulfillment_state,
+  intent_fingerprint,
+  payment_receipt,
+  payment_tx_hash,
+  upstream_status
 `;
 
 /** Minimal query surface shared by pg.Pool and pg.PoolClient. */
@@ -74,7 +78,11 @@ CREATE TABLE IF NOT EXISTS ${table} (
   upstream JSONB,
   auth_state TEXT,
   settlement_state TEXT,
-  fulfillment_state TEXT
+  fulfillment_state TEXT,
+  intent_fingerprint TEXT,
+  payment_receipt TEXT,
+  payment_tx_hash TEXT,
+  upstream_status INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ${table}_agent_idempotency_idx
   ON ${table} (agent_id, idempotency_key)
@@ -84,6 +92,10 @@ CREATE INDEX IF NOT EXISTS ${table}_agent_created_idx
 ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS auth_state TEXT;
 ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS settlement_state TEXT;
 ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS fulfillment_state TEXT;
+ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS intent_fingerprint TEXT;
+ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS payment_receipt TEXT;
+ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS payment_tx_hash TEXT;
+ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS upstream_status INTEGER;
 `;
 }
 
@@ -101,6 +113,10 @@ interface AuditRow {
   auth_state: string | null;
   settlement_state: string | null;
   fulfillment_state: string | null;
+  intent_fingerprint: string | null;
+  payment_receipt: string | null;
+  payment_tx_hash: string | null;
+  upstream_status: number | null;
 }
 
 function rowToEntry(row: AuditRow): AuditEntry {
@@ -129,6 +145,10 @@ function rowToEntry(row: AuditRow): AuditEntry {
   if (row.fulfillment_state !== null) {
     entry.fulfillmentState = row.fulfillment_state as FulfillmentState;
   }
+  if (row.intent_fingerprint !== null) entry.intentFingerprint = row.intent_fingerprint;
+  if (row.payment_receipt !== null) entry.paymentReceipt = row.payment_receipt;
+  if (row.payment_tx_hash !== null) entry.paymentTxHash = row.payment_tx_hash;
+  if (row.upstream_status !== null) entry.upstreamStatus = row.upstream_status;
   return entry;
 }
 
@@ -261,7 +281,7 @@ export class PgLedger implements AuditLog {
     try {
       await client.query(
         `INSERT INTO ${this.table} (${COLUMNS})
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
         [
           entry.id,
           entry.createdAt,
@@ -276,6 +296,10 @@ export class PgLedger implements AuditLog {
           entry.authState ?? null,
           entry.settlementState ?? null,
           entry.fulfillmentState ?? null,
+          entry.intentFingerprint ?? null,
+          entry.paymentReceipt ?? null,
+          entry.paymentTxHash ?? null,
+          entry.upstreamStatus ?? null,
         ],
       );
     } catch (err) {
@@ -309,10 +333,20 @@ export class PgLedger implements AuditLog {
         `budget:${input.agentId}`,
       ]);
 
+      // Fetch (a) allowed rows inside the largest rolling window, plus
+      // (b) every outstanding unresolved commitment regardless of age —
+      // "pending"/"unknown" settlements and pre-signing reservations must
+      // never age out of the budget until resolved. summarizeWindowSpend
+      // applies the same split.
       const from = new Date(Date.parse(input.now) - LARGEST_WINDOW_MS).toISOString();
       const result = await client.query<AuditRow>(
         `SELECT ${COLUMNS} FROM ${this.table}
-         WHERE agent_id = $1 AND outcome = 'allowed' AND created_at >= $2::timestamptz`,
+         WHERE agent_id = $1 AND outcome = 'allowed'
+           AND (
+             created_at >= $2::timestamptz
+             OR settlement_state IN ('pending', 'unknown')
+             OR auth_state = 'pending'
+           )`,
         [input.agentId, from],
       );
       const spentInWindow = summarizeWindowSpend(
@@ -338,6 +372,15 @@ export class PgLedger implements AuditLog {
     }
   }
 
+  /**
+   * Finalizes a reservation with its settlement result and evidence
+   * (`payment_receipt`, `payment_tx_hash`, `upstream_status`). The UPDATE is
+   * guarded so only unresolved rows can transition: `pending`, `unknown`, or
+   * a pre-signing reservation (`settlement_state = 'none'` AND
+   * `auth_state = 'pending'`). A confirmed `settled` row can therefore never
+   * silently regress (e.g. to `failed`); a stale finalization is ignored and
+   * the row's current state is returned unchanged.
+   */
   async finalizeEntry(id: string, update: EntryFinalization): Promise<AuditEntry> {
     const upstream = update.upstream === undefined ? null : JSON.stringify(update.upstream);
     const result = await this.pool.query<AuditRow>(
@@ -346,8 +389,15 @@ export class PgLedger implements AuditLog {
            upstream_ok = $3,
            auth_state = $4,
            settlement_state = $5,
-           fulfillment_state = $6
+           fulfillment_state = $6,
+           payment_receipt = $7,
+           payment_tx_hash = $8,
+           upstream_status = $9
        WHERE id = $1
+         AND (
+           settlement_state IN ('pending', 'unknown')
+           OR (settlement_state = 'none' AND auth_state = 'pending')
+         )
        RETURNING ${COLUMNS}`,
       [
         id,
@@ -356,11 +406,18 @@ export class PgLedger implements AuditLog {
         update.authState,
         update.settlementState,
         update.fulfillmentState,
+        update.paymentReceipt ?? null,
+        update.paymentTxHash ?? null,
+        update.upstreamStatus ?? null,
       ],
     );
     const row = result.rows[0];
-    if (row === undefined) throw new Error(`Audit entry ${id} not found for finalization.`);
-    return rowToEntry(row);
+    if (row !== undefined) return rowToEntry(row);
+    // No row updated: either the entry does not exist, or it is already
+    // finalized and the guard refused the stale transition.
+    const existing = await this.findById(id);
+    if (existing === null) throw new Error(`Audit entry ${id} not found for finalization.`);
+    return existing;
   }
 
   async findById(id: string): Promise<AuditEntry | null> {

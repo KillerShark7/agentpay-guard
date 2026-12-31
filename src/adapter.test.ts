@@ -1122,4 +1122,104 @@ describe("guard challenge negotiation", () => {
       await upstream.close();
     }
   });
+
+  test("allowedPayTo requires the X-Payment-Required header: a request without it is rejected before signing", async () => {
+    const upstream = await startCapture((_req, res) =>
+      sendJson(res, 200, { charged: true, receiptId: "rcpt_should_not_happen" }),
+    );
+    const ledger = new InMemoryLedger();
+    const signerCalls: AdapterChargeInput[] = [];
+    const guard = createGuardServer({
+      rules: GUARD_RULES,
+      ledger,
+      upstreamUrl: upstream.url,
+      adapter: new X402Adapter({
+        upstreamUrl: upstream.url,
+        signer: (input) => {
+          signerCalls.push(input);
+          return { payment: "never", signature: "never" };
+        },
+      }),
+      allowedPayTo: ["0xgood"],
+    });
+    const guardUrl = await listen(guard);
+    try {
+      // No X-Payment-Required header at all: would otherwise bypass the allowlist.
+      const res = await postPay(
+        guardUrl,
+        makePayment({ id: "req_no_challenge", amount: { amount: 500, currency: "USD" } }),
+      );
+      assert.equal(res.status, 403);
+      const body = (await res.json()) as ChallengePayBody;
+      assert.equal(body.decision?.code, "CHALLENGE_REQUIRED");
+      assert.equal(body.decision?.ruleId, null);
+      assert.equal(upstream.requests.length, 0, "must not contact upstream");
+      assert.equal(signerCalls.length, 0, "must not sign");
+
+      const entry = (await ledger.list())[0];
+      assert.equal(entry?.outcome, "blocked");
+      assert.equal(entry?.code, "CHALLENGE_REQUIRED");
+      assert.equal(entry?.authState, "rejected");
+      assert.equal(entry?.settlementState, "none");
+
+      // With the header present (pinned payTo), the same payment succeeds.
+      const ok = await postPayWithChallenge(
+        guardUrl,
+        makePayment({ id: "req_with_challenge", amount: { amount: 500, currency: "USD" } }),
+        "500 USD; payTo=0xgood; chain=base",
+      );
+      assert.equal(ok.status, 200);
+      assert.equal(signerCalls.length, 1);
+      assert.equal(upstream.requests.length, 1);
+    } finally {
+      guard.closeAllConnections();
+      await closeServer(guard);
+      await upstream.close();
+    }
+  });
+
+  test("x402 adapter in strict mode (strictChallengeAmount) also requires the challenge header", async () => {
+    const upstream = await startCapture((_req, res) =>
+      sendJson(res, 200, { charged: true, receiptId: "rcpt_strict" }),
+    );
+    const ledger = new InMemoryLedger();
+    const signerCalls: AdapterChargeInput[] = [];
+    const guard = createGuardServer({
+      rules: GUARD_RULES,
+      ledger,
+      upstreamUrl: upstream.url,
+      adapter: new X402Adapter({
+        upstreamUrl: upstream.url,
+        signer: (input) => {
+          signerCalls.push(input);
+          return { payment: "strict-pay", signature: "strict-sig" };
+        },
+      }),
+      strictChallengeAmount: true,
+    });
+    const guardUrl = await listen(guard);
+    try {
+      const missing = await postPay(
+        guardUrl,
+        makePayment({ id: "req_strict_missing", amount: { amount: 500, currency: "USD" } }),
+      );
+      assert.equal(missing.status, 403);
+      const body = (await missing.json()) as ChallengePayBody;
+      assert.equal(body.decision?.code, "CHALLENGE_REQUIRED");
+      assert.equal(upstream.requests.length, 0);
+      assert.equal(signerCalls.length, 0);
+
+      const ok = await postPayWithChallenge(
+        guardUrl,
+        makePayment({ id: "req_strict_ok", amount: { amount: 500, currency: "USD" } }),
+        "500 USD",
+      );
+      assert.equal(ok.status, 200);
+      assert.equal(upstream.requests.length, 1);
+    } finally {
+      guard.closeAllConnections();
+      await closeServer(guard);
+      await upstream.close();
+    }
+  });
 });

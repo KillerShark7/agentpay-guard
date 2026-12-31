@@ -1,6 +1,6 @@
 # agentpay-guard
 
-`agentpay-guard` is a platform-agnostic payment firewall and audit control plane for autonomous AI agents, focused on x402 crash recovery and double-pay prevention. It sits between your agent and any paid API (Stripe, x402, or your own billing endpoint), decides every payment against spending limits and merchant rules before anything is charged, and writes an append-only audit entry for every attempt (see [Crash-Recovery Demo](#crash-recovery-demo)).
+`agentpay-guard` is a platform-agnostic payment firewall and audit control plane for autonomous AI agents, focused on x402 crash recovery and double-pay prevention. It sits between your agent and any paid API (Stripe, x402, or your own billing endpoint), decides every payment against spending limits and merchant rules before anything is charged, and writes a durable audit entry for every attempt (see [Crash-Recovery Demo](#crash-recovery-demo)).
 
 ```
   AI Agent
@@ -8,7 +8,7 @@
      ▼
   agentpay-guard (:4020)
      │  ──▶ Policy Engine  (merchant block/allow lists, spend limits)
-     │  ──▶ Audit Ledger   (immutable entries, idempotency keys)
+     │  ──▶ Audit Ledger   (append-only-by-convention, mutable lifecycle states, idempotency keys)
      │
      │  allowed only: POST /charge
      ▼
@@ -50,7 +50,8 @@ Only the `<amount> <CURRENCY>` part is required — `<CURRENCY>` is 3–6 upperc
 | Header matches `<positive integer minor units> <CURRENCY>[; key=value]…` | `CHALLENGE_MALFORMED` | always |
 | Challenge amount is greater than zero | `CHALLENGE_INVALID_AMOUNT` | always |
 | Challenge currency equals the payment currency | `CHALLENGE_CURRENCY_MISMATCH` | always |
-| Challenge amount equals the payment amount | `CHALLENGE_AMOUNT_MISMATCH` | only with `strictChallengeAmount: true` on `createGuardServer` |
+| `X-Payment-Required` header is present | `CHALLENGE_REQUIRED` | when `allowedPayTo` is configured, or when the x402 adapter is used with `strictChallengeAmount: true` |
+| Challenge amount equals the payment amount | `CHALLENGE_AMOUNT_MISMATCH` | when `strictChallengeAmount` is true — **the default in `npm start`** (`STRICT_CHALLENGE_AMOUNT=false` opts out); `createGuardServer` defaults it to false |
 | Challenge pins a `payTo` that is in the configured allowlist | `CHALLENGE_PAY_TO_NOT_ALLOWED` | only when `allowedPayTo` (or `X402_ALLOWED_PAY_TO`) is configured — a challenge with no `payTo` also fails closed |
 
 A failed check is a blocked decision: HTTP `403`, audited as a blocked entry (so it never consumes spend-window budget and idempotent replays keep the `403`), and nothing is signed or settled. A valid challenge is passed to the payment adapter — `X402Adapter` forwards the raw `X-Payment-Required` value to settlement.
@@ -72,24 +73,32 @@ Every audit entry records three lifecycle states (persisted as `auth_state` / `s
 How the guard fills them:
 
 - **Blocked by policy or challenge** → `rejected` / `none` / `none`.
-- **2xx settlement** → `signed` / `settled` / `delivered`.
-- **Non-2xx WITH settlement evidence** (receipt id, `X-Payment-Receipt`, tx hash, `X-Payment-Tx` in the response) → `signed` / `settled` / `error_after_settlement` — a "paid but failed" discrepancy. Funds moved, so the amount still counts toward the spend window.
-- **No HTTP response** (network error / timeout, adapter `status: 0`) → `signed` / `unknown` / `none` — ambiguous; treated as spent (fail-closed).
-- **Explicit non-2xx with no settlement evidence** → `signed` / `failed` / `none` — the reservation is released.
+- **Pre-signing reservation** (inserted by `admitBudget` before the signer/adapter runs) → `pending` / `none` / `none`. It counts toward the budget until `finalizeEntry` records the settlement outcome.
+- **2xx settlement** (other than 202) → `signed` / `settled` / `delivered`.
+- **HTTP 202 Accepted** → `signed` / `pending` / `none` — accepted, not confirmed: budget stays reserved.
+- **Non-2xx WITH settlement evidence** (receipt id, `X-Payment-Receipt`, tx hash, `X-Payment-Tx` in headers or body) → `signed` / `settled` / `error_after_settlement` — a "paid but failed" discrepancy. Funds moved, so the amount still counts toward the spend window.
+- **Definitively proven non-execution** — adapter `nonSettlementProof: true` (e.g. refused to sign: `CHALLENGE_DRIFT`) or an explicit client-error rejection (`400/401/402/403/404/405/413/415/429`) → `signed` / `failed` / `none` — the ONLY cases that release the reservation.
+- **Everything else is ambiguous → `unknown`** (budget stays reserved, fail-closed): receipt-less `422`, `408`, `500/502/503/504`, socket errors, and timeouts (`status: 0`). Ambiguity never releases budget. Responses and replays for an `unknown` entry carry `{ code: "SETTLEMENT_UNKNOWN", budgetReserved: true, safeToResubmitPayment: false, nextAction: "CHECK_PAYMENT_STATUS" }`.
 
-Operators can list discrepancies with `GET /audit?fulfillmentState=error_after_settlement`.
+Settlement evidence extracted by the adapter is persisted on the entry (`paymentReceipt`, `paymentTxHash`, `upstreamStatus` → columns `payment_receipt`, `payment_tx_hash`, `upstream_status`). `finalizeEntry` is guarded (`WHERE settlement_state IN ('pending','unknown') OR (settlement_state = 'none' AND auth_state = 'pending')`) so a confirmed `settled` row can never be silently downgraded to `failed` by a stale finalization — stale transitions are ignored and the current row is returned unchanged. Operators can list discrepancies with `GET /audit?fulfillmentState=error_after_settlement`.
 
-**Atomic budget reservation:** budget admission (`AuditLog.admitBudget`) serializes check-and-reserve per principal — in `PgLedger` one transaction holds `pg_advisory_xact_lock(hashtext('budget:' || agentId))` around reading window spend and inserting the entry — so two concurrent requests cannot both pass the same rolling-window limit. An admitted payment is inserted as `settlementState: "pending"` (the reservation, which counts toward the window); after settlement `finalizeEntry` moves it to its final state. `pending`, `settled`, and `unknown` entries count toward the window; `failed` and `none` do not. While another request is mid-settlement, an idempotent duplicate waits (polling) for the reservation to finalize and then replays it, or answers `409 PAYMENT_IN_PROGRESS` if it doesn't finalize within ~5s. (`InMemoryLedger.admitBudget` is atomic by construction: the read-and-insert runs synchronously.)
+**Atomic budget reservation & exposure aging:** budget admission (`AuditLog.admitBudget`) serializes check-and-reserve per principal — in `PgLedger` one transaction holds `pg_advisory_xact_lock(hashtext('budget:' || agentId))` around reading window spend and inserting the entry — so two concurrent requests cannot both pass the same rolling-window limit. An admitted payment is inserted as a pre-signing reservation (`authState: "pending"`, `settlementState: "none"`); after settlement `finalizeEntry` moves it to its final state. Budget accounting separates two classes: confirmed spend (`settled`, or legacy `upstreamOk !== false`) counts only inside its rolling window, while **outstanding unresolved exposures** (`settlementState` `pending`/`unknown`, or `authState: "pending"` before finalization) **always count toward available budget regardless of age** — an `unknown` payment from months ago keeps reducing the limit until it is reconciled or resolved, so uncertainty can never age out of the windows. While another request is mid-settlement, an idempotent duplicate waits (polling) for the reservation to finalize and then replays it, or answers `409 PAYMENT_IN_PROGRESS` if it doesn't finalize within ~5s. (`InMemoryLedger.admitBudget` is atomic by construction: the read-and-insert runs synchronously.)
 
 ### Idempotency & replay
 
 If a request carries an `idempotencyKey`, a repeat for the same `agentId` + key is never re-charged. The cached audit entry is replayed with header `x-idempotent-replay: true` and body `{ decision, auditId, upstream, replayed: true }`, using the HTTP status of the original result:
 
-| Original result | Replay status | Extra field |
+| Original result | Replay status | Extra fields |
 | --- | --- | --- |
 | blocked | `403` | — |
 | allowed, upstream 2xx | `200` | — |
-| allowed, upstream failed | `502` | `error: "UPSTREAM_ERROR"` |
+| allowed, definitive failure (`failed`) | `502` | `error: "UPSTREAM_ERROR"` |
+| allowed, `unknown` settlement | `502` | `error: "UPSTREAM_ERROR"` + `code: "SETTLEMENT_UNKNOWN"`, `budgetReserved: true`, `safeToResubmitPayment: false`, `nextAction: "CHECK_PAYMENT_STATUS"` |
+
+**Idempotency keys are bound to the payment intent.** Every entry stores a deterministic SHA-256 `intentFingerprint` (persisted as `intent_fingerprint`) over the normalized intent: `agentId`, amount, currency, merchant id + category, and description (request id, timestamps, the key itself, and the display-only merchant name are excluded). On every replay path (initial lookup, pending poll, and `23505` recovery):
+
+- same key + same fingerprint → replay the stored outcome;
+- same key + **different** fingerprint (different amount, destination, or description) → HTTP `409` `{ code: "IDEMPOTENCY_CONFLICT", safeToResubmitPayment: false }` — nothing is replayed or charged. (Legacy rows written before fingerprints existed replay unverified.)
 
 Concurrent requests with the same key are serialized in-process so only the first reaches upstream.
 
@@ -110,10 +119,10 @@ npm run typecheck
 
 **Ledger:** without `DATABASE_URL` the guard uses `InMemoryLedger` (zero config, process lifetime only). With `DATABASE_URL` set it uses `PgLedger`, which runs an idempotent `init()` to create the `audit_entries` table and its indexes — including a partial unique index on `(agent_id, idempotency_key)` that rejects duplicate charges across processes — and closes its pool on `SIGINT`/`SIGTERM`.
 
-**Payment adapters:** settlement goes through a `PaymentAdapter` (`src/adapter.ts`); startup logs the active one as `[agentpay-guard] payment adapter: <name>`. Adapters never alter policy decisions — a non-2xx response or network error is simply `ok: false`, so the entry keeps `upstreamOk: false`, replays stay `502`, and the spend window is not consumed.
+**Payment adapters:** settlement goes through a `PaymentAdapter` (`src/adapter.ts`); startup logs the active one as `[agentpay-guard] payment adapter: <name>`. Adapters never alter policy decisions — a non-2xx response or network error is simply `ok: false`, so the entry keeps `upstreamOk: false` and replays stay `502`. Whether the budget is released depends on what the adapter can prove: only definitive non-execution (`nonSettlementProof`, or an explicit client-error rejection such as 402) releases it; ambiguous failures keep the budget reserved as `unknown`.
 
 - `PAYMENT_ADAPTER=http` (default) — `HttpChargeAdapter`: generic `POST {upstreamUrl}/charge` JSON call.
-- `PAYMENT_ADAPTER=x402` — `X402Adapter`: signs a payment authorization and POSTs it to the settlement path (`/charge`) with `X-Payment-Required` (when a 402 challenge is supplied) and `Idempotency-Key` (when present). Header names default to `X-Payment` / `X-Payment-Signature` and are configurable (`paymentHeaderName`, `signatureHeaderName`), as is the `signer` callback. Without a custom signer it uses an offline, deterministic **demo signer** — not real cryptography.
+- `PAYMENT_ADAPTER=x402` — `X402Adapter`: an **x402-inspired demo adapter** (header/JSON based) — signs a payment authorization and POSTs it to the settlement path (`/charge`) with `X-Payment-Required` (when a 402 challenge is supplied) and `Idempotency-Key` (when present). Header names default to `X-Payment` / `X-Payment-Signature` and are configurable (`paymentHeaderName`, `signatureHeaderName`), as is the `signer` callback. Without a custom signer it uses an offline, deterministic **demo signer** — not real cryptography. It has **not** been tested against an official x402 v2 Base64 transport or facilitator.
 
 ### Configuration & hardening
 
@@ -123,7 +132,8 @@ npm run typecheck
 | `PAYMENT_ADAPTER` | `http` | `http` or `x402`. |
 | `AUDIT_BEARER_TOKEN` | unset | When set, `GET /audit` requires `Authorization: Bearer <token>` (constant-time comparison, 401 otherwise). `POST /pay`, `GET /health`, and unknown routes are unaffected; unset keeps local dev open. `demo-agent.ts` sends the same env var as its bearer credential. |
 | `PAY_BEARER_TOKEN` | unset | When set, `POST /pay` requires `Authorization: Bearer <token>` (constant-time comparison, 401 before the body is read or anything is audited/settled). Independent of `AUDIT_BEARER_TOKEN`; `GET /audit`, `GET /health`, and unknown routes are unaffected. `demo-agent.ts` sends the same env var on `/pay`. |
-| `X402_ALLOWED_PAY_TO` | unset | Comma-separated destination addresses. When set, an `X-Payment-Required` challenge must pin a `payTo` in this list, or the payment is blocked with `CHALLENGE_PAY_TO_NOT_ALLOWED` (equivalent to `allowedPayTo` on `createGuardServer`). |
+| `X402_ALLOWED_PAY_TO` | unset | Comma-separated destination addresses. When set, an `X-Payment-Required` challenge MUST be present (`CHALLENGE_REQUIRED` if the header is missing) and must pin a `payTo` in this list, or the payment is blocked with `CHALLENGE_PAY_TO_NOT_ALLOWED` (equivalent to `allowedPayTo` on `createGuardServer`). |
+| `STRICT_CHALLENGE_AMOUNT` | `true` | `npm start` defaults strict challenge amounts on (challenge amount must equal request amount). Set `false` to disable. |
 | `DATABASE_SSL` | unset | `true` enables TLS to PostgreSQL with certificate verification. |
 | `DATABASE_SSL_REJECT_UNAUTHORIZED` | `true` | Set to `false` to allow self-signed / unverified server certificates (useful with `DATABASE_SSL=true` on managed PG). |
 | `DATABASE_STATEMENT_TIMEOUT_MS` | server default | PostgreSQL `statement_timeout` in ms. |
@@ -158,7 +168,7 @@ curl -sS 'http://localhost:4020/audit?agentId=agent_001&limit=10'
 
 ## Crash-Recovery Demo
 
-`agentpay-guard` focuses on **x402 crash recovery and double-pay prevention**: it makes a payment retried after a mid-flight crash or network drop replay the stored outcome instead of charging again. Its audit log is an **append-only PostgreSQL ledger** — rows are inserted once and the only mutation is finalizing a pending reservation's lifecycle states; there is no external anchoring, hash-chaining, or blockchain-backed immutability, so "append-only" means the application never rewrites past decisions, not that the database is tamper-evident.
+`agentpay-guard` focuses on **x402 crash recovery and double-pay prevention**: it makes a payment retried after a mid-flight crash or network drop replay the stored outcome instead of charging again. Its audit log is a **durable append-only-by-convention PostgreSQL audit table** (`audit_entries`): rows are inserted once and only the lifecycle/finalization fields (states, upstream result, receipt/tx evidence) are updated afterwards. It is **not strictly immutable** — there are no database triggers enforcing that, and no external anchoring, hash-chaining, or blockchain-backed immutability — "append-only" is an application convention, not tamper-evidence.
 
 Run the self-contained demo (its own `crash_demo_entries` table, ephemeral ports, in-memory mock seller, no real funds):
 
@@ -238,7 +248,7 @@ src/
 ## Limitations & roadmap to production
 
 - **Ledger persistence** — the default `InMemoryLedger` loses all audit data and idempotency keys on restart. Set `DATABASE_URL` to use `PgLedger` (PostgreSQL 16): `audit_entries` stores flat columns plus `jsonb` snapshots for `request`, `decision`, and `upstream`, and a partial unique index on `(agent_id, idempotency_key)` rejects duplicate charges with SQLSTATE 23505 (the guard turns a concurrent 23505 into an idempotent replay of the winner). Schema management is `CREATE TABLE IF NOT EXISTS` plus `ALTER TABLE … ADD COLUMN IF NOT EXISTS` inside the locked `init()` transaction — a real migration tool (e.g. `node-pg-migrate`) is still needed for schema evolution. A `pending` reservation whose process crashed mid-settlement is not automatically reaped (it keeps holding budget until reconciled).
-- **Payment rails** — two adapters ship today: `HttpChargeAdapter` (generic `POST /charge`) and `X402Adapter` (HTTP 402 negotiation/settlement headers with a pluggable signer; the bundled signer is a demo placeholder, so production needs a wallet-backed x402 signer and automatic 402 challenge negotiation). A Stripe / Agentic Commerce Protocol (ACP) adapter is next when needed — implement `PaymentAdapter` and pass it as `adapter` to `createGuardServer`.
+- **Payment rails** — two adapters ship today: `HttpChargeAdapter` (generic `POST /charge`) and `X402Adapter`, an **x402-inspired demo adapter** (header/JSON based, with a pluggable signer; the bundled signer is a demo placeholder). It has not been tested against an official x402 v2 Base64 transport or facilitator; production needs a wallet-backed signer, verified facilitator compatibility, and automatic 402 challenge negotiation. A Stripe / Agentic Commerce Protocol (ACP) adapter is next when needed — implement `PaymentAdapter` and pass it as `adapter` to `createGuardServer`.
 - **Coarse authentication** — optional shared bearer tokens (`PAY_BEARER_TOKEN`, `AUDIT_BEARER_TOKEN`) protect the endpoints; production needs per-agent API keys or mTLS and per-agent rate limits.
 - **Static rules** — rules are hard-coded in `src/index.ts`; load them from a config file or database with versioning.
 - **Window approximation** — a rolling `month` is treated as 30 days.

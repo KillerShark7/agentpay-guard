@@ -120,6 +120,7 @@ describe("countsTowardWindow / summarizeWindowSpend", () => {
       [{ settlementState: "none" }, false],
       [{ outcome: "blocked", settlementState: "none" }, false],
       [{ outcome: "blocked", settlementState: "settled" }, false], // blocked never counts
+      [{ authState: "pending", settlementState: "none" }, true], // pre-signing reservation
       [{}, true], // legacy entry without lifecycle fields: counted
       [{ upstreamOk: false }, false], // legacy failure: not counted
       [{ upstreamOk: true }, true],
@@ -165,5 +166,79 @@ describe("countsTowardWindow / summarizeWindowSpend", () => {
   test("windows with no budget-consuming entries are omitted", () => {
     const entries = [stateful("failed", minutesAgo(1), { settlementState: "failed" })];
     assert.deepEqual(summarizeWindowSpend(entries, "agent_1", "USD", NOW), {});
+  });
+
+  test("unresolved exposures never age out of rolling windows; confirmed spend does", () => {
+    const sixtyDaysAgo = new Date(Date.parse(NOW) - 60 * 24 * 60 * 60 * 1000).toISOString();
+    const fortyFiveDaysAgo = new Date(Date.parse(NOW) - 45 * 24 * 60 * 60 * 1000).toISOString();
+    const entries: AuditEntry[] = [
+      // 60 days ago, unresolved (unknown): counts in EVERY window despite its age.
+      stateful("old-unknown", sixtyDaysAgo, {
+        settlementState: "unknown",
+        amount: { amount: 2500, currency: "USD" },
+      }),
+      // 60 days ago, settled: ages out of every rolling window.
+      stateful("old-settled", sixtyDaysAgo, {
+        settlementState: "settled",
+        amount: { amount: 999, currency: "USD" },
+      }),
+      // 45 days ago, pre-signing reservation (auth pending): never ages out either.
+      stateful("old-pending-auth", fortyFiveDaysAgo, {
+        authState: "pending",
+        settlementState: "none",
+        amount: { amount: 100, currency: "USD" },
+      }),
+      // Recent settled spend: counts normally inside the hour window.
+      stateful("recent-settled", minutesAgo(5), {
+        settlementState: "settled",
+        amount: { amount: 50, currency: "USD" },
+      }),
+    ];
+    const totals = summarizeWindowSpend(entries, "agent_1", "USD", NOW);
+    // 2500 (old unknown) + 100 (old pending-auth) + 50 (recent settled) = 2650.
+    // The 999 old settled entry aged out of every window.
+    assert.equal(totals.hour?.amount, 2650);
+    assert.equal(totals.day?.amount, 2650);
+    assert.equal(totals.week?.amount, 2650);
+    assert.equal(totals.month?.amount, 2650);
+  });
+});
+
+describe("InMemoryLedger.finalizeEntry lifecycle guard", () => {
+  test("a stale failed finalization cannot downgrade a settled row", async () => {
+    const ledger = new InMemoryLedger();
+    const reservation: AuditEntry = {
+      ...makeEntry("r1", "2026-06-01T12:00:00.000Z"),
+      authState: "pending",
+      settlementState: "none",
+      fulfillmentState: "none",
+    };
+    await ledger.append(reservation);
+
+    const settled = await ledger.finalizeEntry("r1", {
+      upstream: { charged: true, receiptId: "rcpt_ok" },
+      upstreamOk: true,
+      authState: "signed",
+      settlementState: "settled",
+      fulfillmentState: "delivered",
+      paymentReceipt: "rcpt_ok",
+      upstreamStatus: 200,
+    });
+    assert.equal(settled.settlementState, "settled");
+    assert.equal(settled.paymentReceipt, "rcpt_ok");
+
+    const stale = await ledger.finalizeEntry("r1", {
+      upstream: { error: "late failure" },
+      upstreamOk: false,
+      authState: "signed",
+      settlementState: "failed",
+      fulfillmentState: "none",
+      upstreamStatus: 500,
+    });
+    assert.equal(stale.settlementState, "settled");
+    assert.equal(stale.fulfillmentState, "delivered");
+    assert.deepEqual(stale.upstream, { charged: true, receiptId: "rcpt_ok" });
+    assert.equal(stale.upstreamStatus, 200);
+    assert.deepEqual(await ledger.findById("r1"), stale);
   });
 });

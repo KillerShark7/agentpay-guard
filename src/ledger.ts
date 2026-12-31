@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   AuditEntry,
   AuthState,
@@ -83,41 +83,78 @@ export interface AuditLifecycle {
 }
 
 /**
- * True when an entry holds or consumes rolling-window budget:
- * - only `"allowed"` entries count (blocked entries never reserve budget);
- * - entries with lifecycle states count while settlement is `"pending"`
- *   (an in-flight reservation), `"settled"`, or `"unknown"` (ambiguous
- *   network failure — treated as spent, fail-closed);
- * - a definitively `"failed"` settlement (or `"none"`) releases its
- *   reservation and no longer counts;
- * - legacy entries without lifecycle states fall back to `upstreamOk !== false`.
+ * True when a reservation may still be finalized: in-flight / HTTP-202
+ * `"pending"`, ambiguous `"unknown"`, or a pre-signing reservation
+ * (`settlementState: "none"` + `authState: "pending"`). Once finalized
+ * (e.g. `"settled"`) the row's lifecycle is immutable — stale finalizations
+ * are refused so a confirmed settlement can never silently regress.
+ * `PgLedger.finalizeEntry` enforces the same predicate in its UPDATE's WHERE.
  */
-export function countsTowardWindow(entry: AuditEntry): boolean {
+export function canFinalizeEntry(entry: AuditEntry): boolean {
+  return (
+    entry.settlementState === "pending" ||
+    entry.settlementState === "unknown" ||
+    (entry.settlementState === "none" && entry.authState === "pending")
+  );
+}
+
+/**
+ * True when an entry is an OUTSTANDING, UNRESOLVED commitment that must keep
+ * counting toward available budget until it is resolved — regardless of how
+ * old it is:
+ * - allowed entries with `settlementState` `"pending"` (in-flight reservation
+ *   or HTTP 202 "accepted, not confirmed") or `"unknown"` (ambiguous outcome:
+ *   the payment may have executed — never release on uncertainty);
+ * - pre-signing reservations with `authState: "pending"`.
+ */
+export function isOutstandingExposure(entry: AuditEntry): boolean {
   if (entry.outcome !== "allowed") return false;
-  if (entry.settlementState !== undefined) {
-    return (
-      entry.settlementState === "pending" ||
-      entry.settlementState === "settled" ||
-      entry.settlementState === "unknown"
-    );
-  }
+  if (entry.settlementState === "pending" || entry.settlementState === "unknown") return true;
+  if (entry.authState === "pending") return true;
+  return false;
+}
+
+/**
+ * True when an entry is CONFIRMED spend: `settlementState: "settled"` (which
+ * includes "settled + error_after_settlement" — funds moved), or, for legacy
+ * entries without lifecycle fields, `upstreamOk !== false`. Definitively
+ * `"failed"` and `"none"` entries never count.
+ */
+function isConfirmedWindowSpend(entry: AuditEntry): boolean {
+  if (entry.outcome !== "allowed") return false;
+  if (entry.settlementState !== undefined) return entry.settlementState === "settled";
   return entry.upstreamOk !== false;
 }
 
 /**
+ * True when an entry holds or consumes budget at all: confirmed spend (counts
+ * inside its rolling window) or an outstanding unresolved exposure (counts in
+ * every window until resolved).
+ */
+export function countsTowardWindow(entry: AuditEntry): boolean {
+  return isOutstandingExposure(entry) || isConfirmedWindowSpend(entry);
+}
+
+/**
  * Sums budget-consuming entries for `agentId` in `currency` within each
- * rolling window ending at `nowIso`.
+ * rolling window ending at `nowIso`. Two distinct classes count:
  *
- * - Only entries that `countsTowardWindow` (settled, pending reservations,
- *   ambiguous `unknown` outcomes; or legacy `upstreamOk !== false`) count.
- * - Every bound check compares UTC epoch milliseconds parsed from ISO 8601
- *   timestamps — never raw strings — so offsets and TIMESTAMPTZ round-trips
- *   cannot introduce timezone drift.
- * - Entries dated in the future are NOT excluded: a concurrent request's
- *   `now` can precede another request's reservation timestamp by a few
- *   milliseconds, and dropping it would let both pass the same limit. Counting
- *   them is the fail-closed choice for a budget.
- * - Windows with no matching entries are omitted (policy treats them as 0).
+ * 1. Confirmed spend inside the rolling window (`settlementState: "settled"`,
+ *    or legacy entries with `upstreamOk !== false`). Counted only while
+ *    `createdAt >= now - window`; older confirmed spend ages out normally.
+ * 2. Outstanding unresolved commitments (`settlementState` `"pending"` or
+ *    `"unknown"`, or `authState: "pending"` before finalization). These are
+ *    NEVER cut off by the rolling window: an unresolved exposure (e.g. an
+ *    "unknown" payment from months ago) keeps reducing available budget in
+ *    every window until it is resolved, so uncertainty can never silently
+ *    age out of the limits.
+ *
+ * Every bound check compares UTC epoch milliseconds parsed from ISO 8601
+ * timestamps — never raw strings — so offsets and TIMESTAMPTZ round-trips
+ * cannot introduce timezone drift. Entries dated slightly in the future
+ * still count (a concurrent request's `now` can precede another request's
+ * reservation timestamp by a few milliseconds; dropping it would let both
+ * pass the same limit). Windows with no matching entries are omitted.
  */
 export function summarizeWindowSpend(
   entries: readonly AuditEntry[],
@@ -126,22 +163,31 @@ export function summarizeWindowSpend(
   nowIso: string,
 ): Partial<Record<SpendWindow, Money>> {
   const nowMs = Date.parse(nowIso);
-  const usable: Array<{ ts: number; amount: number }> = [];
+  const confirmed: Array<{ ts: number; amount: number }> = [];
+  let outstandingAmount = 0;
+  let outstandingCount = 0;
+
   for (const entry of entries) {
     if (entry.agentId !== agentId) continue;
-    if (!countsTowardWindow(entry)) continue;
+    if (entry.outcome !== "allowed") continue;
     if (entry.amount.currency !== currency) continue;
+    if (isOutstandingExposure(entry)) {
+      outstandingAmount += entry.amount.amount;
+      outstandingCount += 1;
+      continue;
+    }
+    if (!isConfirmedWindowSpend(entry)) continue;
     const ts = Date.parse(entry.createdAt);
     if (Number.isNaN(ts)) continue;
-    usable.push({ ts, amount: entry.amount.amount });
+    confirmed.push({ ts, amount: entry.amount.amount });
   }
 
   const totals: Partial<Record<SpendWindow, Money>> = {};
   for (const window of SPEND_WINDOWS) {
     const cutoff = nowMs - WINDOW_MS[window];
-    let sum = 0;
-    let count = 0;
-    for (const entry of usable) {
+    let sum = outstandingAmount;
+    let count = outstandingCount;
+    for (const entry of confirmed) {
       if (entry.ts < cutoff) continue;
       sum += entry.amount;
       count += 1;
@@ -149,6 +195,25 @@ export function summarizeWindowSpend(
     if (count > 0) totals[window] = { amount: sum, currency };
   }
   return totals;
+}
+
+/**
+ * Deterministic SHA-256 fingerprint of a payment's economic intent: agent,
+ * amount, currency, destination merchant (id + category), and description.
+ * Cosmetic fields (request id, timestamps, the idempotency key itself, the
+ * display-only merchant name) are excluded so an honest retry fingerprints
+ * identically while a key reused for a different intent does not.
+ */
+export function computeIntentFingerprint(request: PaymentRequest): string {
+  const canonical = JSON.stringify({
+    agentId: request.agentId,
+    amount: request.amount.amount,
+    currency: request.amount.currency,
+    merchantId: request.merchant.id,
+    merchantCategory: request.merchant.category ?? null,
+    description: request.description ?? null,
+  });
+  return createHash("sha256").update(canonical).digest("hex");
 }
 
 // ---------------------------------------------------------------------------
@@ -178,6 +243,12 @@ export interface EntryFinalization extends AuditLifecycle {
   upstream: unknown;
   /** True only when upstream returned 2xx. */
   upstreamOk: boolean;
+  /** Receipt extracted by the adapter (header or body), when present. */
+  paymentReceipt?: string;
+  /** Settlement transaction hash extracted by the adapter, when present. */
+  paymentTxHash?: string;
+  /** HTTP status the upstream returned for the settlement attempt (0 = none). */
+  upstreamStatus?: number;
 }
 
 /**
@@ -275,6 +346,7 @@ export function createAuditEntry(
   entry.authState = lc.authState;
   entry.settlementState = lc.settlementState;
   entry.fulfillmentState = lc.fulfillmentState;
+  entry.intentFingerprint = computeIntentFingerprint(request);
   return entry;
 }
 
@@ -301,11 +373,19 @@ export class InMemoryLedger implements AuditLog {
   async finalizeEntry(id: string, update: EntryFinalization): Promise<AuditEntry> {
     const entry = this.entries.find((e) => e.id === id);
     if (entry === undefined) throw new Error(`Audit entry ${id} not found for finalization.`);
+    // Same lifecycle guard as PgLedger: only unresolved rows may be
+    // finalized, so a confirmed `settled` row can never silently regress
+    // (e.g. a stale `failed` finalization). Stale transitions are ignored
+    // and the current entry is returned unchanged.
+    if (!canFinalizeEntry(entry)) return entry;
     entry.upstream = update.upstream;
     entry.upstreamOk = update.upstreamOk;
     entry.authState = update.authState;
     entry.settlementState = update.settlementState;
     entry.fulfillmentState = update.fulfillmentState;
+    if (update.paymentReceipt !== undefined) entry.paymentReceipt = update.paymentReceipt;
+    if (update.paymentTxHash !== undefined) entry.paymentTxHash = update.paymentTxHash;
+    if (update.upstreamStatus !== undefined) entry.upstreamStatus = update.upstreamStatus;
     return entry;
   }
 
