@@ -145,6 +145,39 @@ sigkill-abc123   agent_sigkill  pay-sigkill-…  100000 USD   pending  none     
 
 Rules: transitions are allowed only from unresolved states (`settlement_state IN ('pending','unknown')` or `settlement_state = 'none'` with `auth_state = 'pending'`). Already-terminal rows are refused with `RECONCILIATION_CONFLICT` (a `settled` row can never be "reconciled" to `failed` and vice versa). `--status settled` sets `authState = signed`, `settlementState = settled`, keeps `fulfillmentState` as `error_after_settlement` if it was already set (otherwise `none`), and merges `--receipt` / `--tx` into `payment_receipt` / `payment_tx_hash`. `--status failed` sets `settlementState = failed`, `fulfillmentState = none`, releasing the reservation. Every reconciliation stamps `reconciled_at`, `reconciled_by` (`--by`, defaults to `cli`), and `reconciliation_reason` (columns added via `ALTER TABLE … ADD COLUMN IF NOT EXISTS` in `PgLedger.init()`). `--agent <agentId>` disambiguates when two agents share the same idempotency key.
 
+## Background Reconciliation Worker
+
+`src/reconciler.ts` provides a zero-dependency `ReconciliationWorker` that periodically checks unresolved payments and resolves them through the same guarded `ledger.reconcileEntry()` used by the reconcile CLI:
+
+```ts
+import { ReconciliationWorker } from "./reconciler.js";
+
+const worker = new ReconciliationWorker({
+  ledger: pgLedger, // any AuditLog (PgLedger / InMemoryLedger)
+  checker: {
+    // StatusChecker: your facilitator / chain oracle
+    check: async (entry) => ({ status: "settled", paymentTxHash: "0x…" }),
+    // or { status: "failed", reason } | { status: "pending" }
+  },
+  intervalMs: 30_000, // default 30s
+  minAgeMs: 60_000, // only rows older than this are checked (default 60s)
+  batchSize: 50, // max rows listed per pass
+  operator: "reconciliation-worker", // recorded as reconciledBy
+  onError: (err, entry) => console.error(entry?.id, err),
+});
+worker.start(); // setInterval loop: overlap-protected + timer.unref()
+// worker.stop(); or: await worker.runOnce() for a single pass
+```
+
+Each pass (`runOnce()` returns `{ checked, settled, failed, skipped, errors }`):
+
+- lists `ledger.list({ unresolved: true, limit: batchSize })` and skips rows younger than `minAgeMs` (so in-flight settlements finish first);
+- `settled` → `reconcileEntry({ resolution: "settled", paymentTxHash, paymentReceipt, reason, operator })` — budget stays consumed;
+- `failed` → `reconcileEntry({ resolution: "failed", reason, operator })` — held budget released;
+- `pending` → left untouched and retried next pass;
+- per-entry errors — checker throw, `ReconciliationConflictError` (an operator resolved the row concurrently), a `settled` verdict without receipt/tx evidence, or an unresolved row with no idempotency key — are reported to `onError` and never abort the rest of the batch;
+- `start()` is idempotent, never starts a pass while the previous one is still running, and `unref()`s its timer so it does not keep Node alive; `stop()` halts the loop (an in-progress pass finishes).
+
 ## Seller-Side Middleware
 
 `src/middleware/seller.ts` is a zero-dependency seller-side counterpart to the proxy: a `node:http` request guard for paid (x402) API endpoints that **validates inputs BEFORE settling** and **replays saved responses/receipts on dropped-connection retries** instead of double-charging:
@@ -316,6 +349,7 @@ src/
   cli/reconcile.ts        stuck-payment reconciliation CLI (`npm run reconcile -- …`)
   cli/guard-process.ts    headless guard runner used by the SIGKILL crash test
   middleware/seller.ts    seller-side validate-before-settle middleware + receipt stores
+  reconciler.ts     background reconciliation worker (StatusChecker, runOnce/start/stop)
   *.test.ts         unit + integration tests (node:test)
 ```
 
