@@ -269,6 +269,17 @@ curl -sS -i -X POST http://localhost:4020/pay \
 curl -sS 'http://localhost:4020/audit?agentId=agent_001&limit=10'
 ```
 
+## Key Isolation (Preventing Proxy Bypass)
+
+`agentpay-guard` only enforces spending limits if **the agent literally cannot pay without it**. If the AI agent can read the raw wallet private key, sign x402 authorizations itself, or call the facilitator with its own credentials, the guard is just a polite suggestion — a prompt injection or buggy tool call can bypass `POST /pay` entirely.
+
+The recommended deployment is two boundaries:
+
+- **Agent container/process** — receives only `GUARD_URL` and a scoped bearer token (`PAY_BEARER_TOKEN` = your `AGENT_TOKEN`). No `PRIVATE_KEY` / signer credentials, no `DATABASE_URL`, no `AUDIT_BEARER_TOKEN`, and no network route to Postgres or the x402 facilitator.
+- **Guard container/process** — holds the signer (`PRIVATE_KEY` / `SIGNER_URL` for a wallet-backed `X402Adapter` signer), `DATABASE_URL`, and `X402_ALLOWED_PAY_TO`. It exposes `POST /pay` (and `/health`) to the agent network; `GET /audit` is protected by `AUDIT_BEARER_TOKEN` (never given to the agent) and `npm run reconcile` runs from an operator-only network.
+
+See [docs/KEY_ISOLATION.md](docs/KEY_ISOLATION.md) for the full boundary rules, an honest list of current limits (single shared `PAY_BEARER_TOKEN` today, `/pay` + `/audit` on one port, demo signer placeholder), a deployment checklist, and the Kubernetes equivalent. An illustrative reference deployment is in [docker-compose.key-isolation.yml](docker-compose.key-isolation.yml) (internal Postgres networking, separate env for `agent`, `guard`, and the operator `reconcile` job).
+
 ## Crash-Recovery Demo
 
 `agentpay-guard` focuses on **x402 crash recovery and double-pay prevention**: it makes a payment retried after a mid-flight crash or network drop replay the stored outcome instead of charging again. Its audit log is a **durable append-only-by-convention PostgreSQL audit table** (`audit_entries`): rows are inserted once and only the lifecycle/finalization fields (states, upstream result, receipt/tx evidence) are updated afterwards. It is **not strictly immutable** — there are no database triggers enforcing that, and no external anchoring, hash-chaining, or blockchain-backed immutability — "append-only" is an application convention, not tamper-evidence.
@@ -351,6 +362,9 @@ src/
   middleware/seller.ts    seller-side validate-before-settle middleware + receipt stores
   reconciler.ts     background reconciliation worker (StatusChecker, runOnce/start/stop)
   *.test.ts         unit + integration tests (node:test)
+docs/
+  KEY_ISOLATION.md  preventing proxy bypass: key isolation & two-boundary deployment guide
+docker-compose.key-isolation.yml   illustrative key-isolated reference deployment
 ```
 
 ## Limitations & roadmap to production

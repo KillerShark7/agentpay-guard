@@ -1,0 +1,114 @@
+# Illustrative reference: key-isolated deployment of agentpay-guard.
+# See docs/KEY_ISOLATION.md for the full explanation.
+#
+#   Boundary 1 — agent:   receives ONLY GUARD_URL + PAY_BEARER_TOKEN (AGENT_TOKEN).
+#                         No PRIVATE_KEY, no signer creds, no DATABASE_URL, no
+#                         AUDIT_BEARER_TOKEN, no facilitator access. `agent-net`
+#                         only, so it cannot reach Postgres or the facilitator.
+#   Boundary 2 — guard:   holds the signer secret, DATABASE_URL and the
+#                         X402_ALLOWED_PAY_TO allowlist; `agent-net` + `internal`
+#                         (+ `egress` for the upstream/facilitator).
+#   Operator (reconcile): `internal` only; run via `compose run --rm reconcile …`.
+#
+# The `build:` entries are placeholders — build/pin your own images. The guard
+# image's entrypoint is expected to run `npm start` (src/index.ts, port 4020)
+# with a wallet-backed signer wired inside the guard for production (the
+# bundled signer is a demo placeholder). NEVER put GUARD_SIGNER_KEY,
+# DATABASE_URL, or AUDIT_BEARER_TOKEN into the agent's environment.
+#
+# Usage:
+#   AGENT_TOKEN=$(openssl rand -hex 16) \
+#   OPS_AUDIT_TOKEN=$(openssl rand -hex 16) \
+#   POSTGRES_PASSWORD=$(openssl rand -hex 16) \
+#   GUARD_ALLOWED_PAY_TO=0x7a3f9c2e5b1d4a6f8e0c2b4d6f8a0c2e4b6d8f0a \
+#   GUARD_SIGNER_KEY=0x... \
+#   docker compose -f docker-compose.key-isolation.yml up -d
+#
+#   docker compose -f docker-compose.key-isolation.yml run --rm reconcile --list
+#   docker compose -f docker-compose.key-isolation.yml run --rm reconcile \
+#       --key <idempotencyKey> --status settled --tx 0x… --reason "verified"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: agentpay_guard
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    # No published ports: reachable only over the `internal` network.
+    networks:
+      - internal
+    volumes:
+      - guard_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d agentpay_guard"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  guard:
+    build: . # your guard image (entrypoint runs `npm start`, port 4020)
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/agentpay_guard
+      PAYMENT_ADAPTER: x402
+      X402_ALLOWED_PAY_TO: ${GUARD_ALLOWED_PAY_TO:?set the destination allowlist}
+      STRICT_CHALLENGE_AMOUNT: "true"
+      # --- secrets: guard-only ---------------------------------------------
+      PAY_BEARER_TOKEN: ${AGENT_TOKEN:?set AGENT_TOKEN}
+      AUDIT_BEARER_TOKEN: ${OPS_AUDIT_TOKEN:?set OPS_AUDIT_TOKEN}
+      GUARD_SIGNER_KEY: ${GUARD_SIGNER_KEY:?set GUARD_SIGNER_KEY}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - agent-net # POST /pay + /health for the agent
+      - internal # Postgres
+      - egress # upstream / x402 facilitator (remove to keep the stack offline)
+    ports:
+      # Loopback only, for local debugging. Agents on agent-net use http://guard:4020.
+      - "127.0.0.1:4020:4020"
+
+  # Operator-only one-shot job. Attached to `internal` only — it reaches
+  # Postgres and never needs the agent network.
+  reconcile:
+    build: . # same image as guard
+    profiles: ["ops"]
+    entrypoint: ["npm", "run", "reconcile", "--"]
+    command: ["--list"]
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/agentpay_guard
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal
+
+  # The AI agent: ONLY the guard URL and the agent bearer token. No
+  # PRIVATE_KEY/signer, no DATABASE_URL, no AUDIT_BEARER_TOKEN, no
+  # facilitator credentials, and no route to Postgres or the facilitator.
+  agent:
+    build: ./agent # placeholder: your agent runtime image
+    environment:
+      GUARD_URL: http://guard:4020
+      PAY_BEARER_TOKEN: ${AGENT_TOKEN:?set AGENT_TOKEN}
+    depends_on:
+      - guard
+    networks:
+      - agent-net # NOT `internal` and NOT `egress`
+
+networks:
+  # Agent-facing network. `internal: true` keeps agents off the internet and
+  # away from the facilitator. If the agent genuinely needs external API
+  # access (e.g. an LLM endpoint), give it a separate restricted egress
+  # network and a policy that still denies the facilitator.
+  agent-net:
+    internal: true
+  # Backend network: Postgres + guard + reconcile. Never shared with the agent.
+  internal:
+    internal: true
+  # Outbound internet for the GUARD ONLY (x402 facilitator / paid upstream).
+  # Attach no other service to this network.
+  egress: {}
+
+volumes:
+  guard_pgdata:
