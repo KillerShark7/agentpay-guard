@@ -602,10 +602,18 @@ describe("challenge validation helpers", () => {
       assert.deepEqual(padded.challenge.amount, { amount: 2500, currency: "EUR" });
       assert.equal(padded.challenge.header, " 2500 EUR ");
     }
+    // Token tickers like USDC (4 letters) are valid currency codes too.
+    const usdc = parsePaymentChallengeStrict(
+      "100000 USDC; payTo=0xabc; chain=base; token=0xUSDC0001",
+    );
+    assert.equal(usdc.ok, true);
+    if (usdc.ok) {
+      assert.deepEqual(usdc.challenge.amount, { amount: 100000, currency: "USDC" });
+    }
   });
 
   test("rejects malformed headers with CHALLENGE_MALFORMED", () => {
-    for (const bad of ["pay up", "12.50 USD", "500", "USD", "500 USD extra", "500 usd", "", "500 USDD"]) {
+    for (const bad of ["pay up", "12.50 USD", "500", "USD", "500 USD extra", "500 usd", "", "500 U", "500 TOOLONGCUR"]) {
       const parsed = parsePaymentChallengeStrict(bad);
       assert.equal(parsed.ok, false, JSON.stringify(bad));
       if (!parsed.ok) {

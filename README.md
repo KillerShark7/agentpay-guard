@@ -1,6 +1,6 @@
 # agentpay-guard
 
-`agentpay-guard` is a platform-agnostic payment firewall and audit control plane for autonomous AI agents. It sits between your agent and any paid API (Stripe, x402, or your own billing endpoint), decides every payment against spending limits and merchant rules before anything is charged, and writes an immutable audit entry for every attempt.
+`agentpay-guard` is a platform-agnostic payment firewall and audit control plane for autonomous AI agents, focused on x402 crash recovery and double-pay prevention. It sits between your agent and any paid API (Stripe, x402, or your own billing endpoint), decides every payment against spending limits and merchant rules before anything is charged, and writes an append-only audit entry for every attempt (see [Crash-Recovery Demo](#crash-recovery-demo)).
 
 ```
   AI Agent
@@ -43,7 +43,7 @@ Window spend is summed from prior `allowed` audit entries for the same `agentId`
 X-Payment-Required: 500 USD; payTo=0xAbC123; chain=base; token=0xUSDC
 ```
 
-Only the `<amount> <CURRENCY>` part is required. Optional pinning parameters: `payTo` (destination address), `chain` (alias `network`), `token` (alias `asset`). Unknown, duplicate, or malformed parameters are rejected as `CHALLENGE_MALFORMED`. When present, the guard verifies the challenge before policy evaluation or any settlement, failing closed:
+Only the `<amount> <CURRENCY>` part is required — `<CURRENCY>` is 3–6 uppercase letters, covering ISO 4217 codes (`USD`, `EUR`) and token tickers (`USDC`, `USDT`). Optional pinning parameters: `payTo` (destination address), `chain` (alias `network`), `token` (alias `asset`). Unknown, duplicate, or malformed parameters are rejected as `CHALLENGE_MALFORMED`. When present, the guard verifies the challenge before policy evaluation or any settlement, failing closed:
 
 | Check | Error code | When |
 | --- | --- | --- |
@@ -156,6 +156,53 @@ curl -sS -i -X POST http://localhost:4020/pay \
 curl -sS 'http://localhost:4020/audit?agentId=agent_001&limit=10'
 ```
 
+## Crash-Recovery Demo
+
+`agentpay-guard` focuses on **x402 crash recovery and double-pay prevention**: it makes a payment retried after a mid-flight crash or network drop replay the stored outcome instead of charging again. Its audit log is an **append-only PostgreSQL ledger** — rows are inserted once and the only mutation is finalizing a pending reservation's lifecycle states; there is no external anchoring, hash-chaining, or blockchain-backed immutability, so "append-only" means the application never rewrites past decisions, not that the database is tamper-evident.
+
+Run the self-contained demo (its own `crash_demo_entries` table, ephemeral ports, in-memory mock seller, no real funds):
+
+```sh
+DATABASE_URL=postgres://localhost:5432/agentpay_guard npm run demo:crash
+```
+
+What it does: a mock x402 seller quotes `0.10 USDC` (`100000 USDC` minor units, pinned `payTo` / `chain=base` / token); the agent pays through agentpay-guard backed by PostgreSQL; the seller **settles the charge and then drops the TCP connection before responding**; the guard records `settlementState: "unknown"` and answers `502`; the guard HTTP server and its `PgLedger` pool are torn down and recreated from scratch (the database is the only surviving state); the agent retries the exact same request with the same idempotency key, and the new guard replays the stored outcome with `x-idempotent-replay: true` without contacting the seller. Example output:
+
+```
+Crash-recovery demo — agentpay-guard
+  ledger: PostgreSQL (table crash_demo_entries)
+  seller: http://127.0.0.1:60675  price: 0.10 USDC
+
+1. GET /resource -> 402 Payment Required
+   X-Payment-Required: 100000 USDC; payTo=0x7a3f9c2e5b1d4a6f8e0c2b4d6f8a0c2e4b6d8f0a; chain=base; token=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913
+
+2. POST /pay via guard #1 (idempotencyKey=crash-demo-…)
+   guard reserved the amount, called the seller, seller SETTLED the charge
+   and dropped the connection before responding (HTTP body never sent)
+   guard finalized: authState=signed settlementState=unknown fulfillmentState=none -> HTTP 502 UPSTREAM_ERROR
+
+3. Guard process torn down: HTTP server closed, PgLedger pool ended.
+   (every bit of in-memory state is gone; PostgreSQL is all that remains)
+
+4. New guard process started (fresh PgLedger pool + HTTP server).
+   POST /pay retry with the exact same body + idempotencyKey=crash-demo-…
+   -> HTTP 502 replayed=true (x-idempotent-replay: true); seller NOT contacted
+
+Summary
+  Seller settlements ........................ 1   (required: 1)
+  Seller /charge requests ................... 1
+  Dropped connections ....................... 1
+  Total charged ............................. 0.10 USDC
+  Extra charged on retry .................... 0.00 USDC   (required: 0.00 USDC)
+  First response ............................ HTTP 502 UPSTREAM_ERROR
+  Retry response ............................ HTTP 502 replayed=true (same auditId: yes)
+  Ledger rows for this idempotency key ...... 1
+  Final ledger row .......................... authState=signed settlementState=unknown fulfillmentState=none
+  RESULT: PASS — the retry replayed the stored outcome; the seller was charged exactly once.
+```
+
+The demo exits non-zero unless the seller settled exactly once and the retry added `0.00 USDC`. The same flow is exercised by `crash-recovery.test.ts` whenever `DATABASE_URL` is set (so it runs in CI against the `postgres:16` service). If PostgreSQL is not reachable it prints setup instructions (`createdb agentpay_guard`, or `docker compose up -d`).
+
 ## CI & optional Docker Postgres
 
 Every push to `main` and every pull request runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on Node 22: `npm ci`, `npm run typecheck`, the database-free `npm test`, and then `npm test` again with `DATABASE_URL` pointing at a `postgres:16` service container so the `PgLedger`, multi-process `23505`, and restart-persistence suites run on every change.
@@ -183,6 +230,8 @@ src/
   mock-upstream.ts  mock paid API (POST /charge, GET /data → 402)
   index.ts          local entry point (`npm start`)
   demo-agent.ts     simulated autonomous agent
+  redact.ts         secret redaction helpers for logs and startup errors
+  demo/crash-recovery.ts  self-contained crash-recovery demo (`npm run demo:crash`)
   *.test.ts         unit + integration tests (node:test)
 ```
 

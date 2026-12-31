@@ -89,8 +89,8 @@ async function postPay(payment: PaymentRequest, challengeHeader?: string): Promi
 }
 
 function parsePaymentRequired(header: string): Money {
-  // Expected format: "<minor units> <ISO 4217 currency>", e.g. "500 USD".
-  const match = /^(\d+)\s+([A-Z]{3})$/.exec(header.trim());
+  // Expected format: "<minor units> <CURRENCY>", e.g. "500 USD" or "100000 USDC".
+  const match = /^(\d+)\s+([A-Z]{3,6})$/.exec(header.trim());
   if (match === null) {
     throw new Error(`Unparseable X-Payment-Required header: ${JSON.stringify(header)}`);
   }

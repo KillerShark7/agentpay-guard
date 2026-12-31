@@ -56,7 +56,8 @@ export type PaymentChallengeParseResult =
       message: string;
     };
 
-const CHALLENGE_PATTERN = /^(-?\d+)\s+([A-Z]{3})$/;
+// 3–6 uppercase letters: ISO 4217 fiat codes (USD, EUR) and token tickers (USDC, USDT, WBTC).
+const CHALLENGE_PATTERN = /^(-?\d+)\s+([A-Z]{3,6})$/;
 const CHALLENGE_PARAM_PATTERN = /^([A-Za-z][A-Za-z0-9]*)=([A-Za-z0-9_.:-]+)$/;
 
 /** Parameter keys (lowercased for matching) mapped to canonical challenge fields. */
@@ -86,7 +87,7 @@ export function parsePaymentChallengeStrict(header: string): PaymentChallengePar
     return {
       ok: false,
       code: "CHALLENGE_MALFORMED",
-      message: `X-Payment-Required must look like "<positive integer minor units> <ISO 4217 currency>[; payTo=…][; chain=…][; token=…]", e.g. "500 USD"; got ${JSON.stringify(header)}.`,
+      message: `X-Payment-Required must look like "<positive integer minor units> <CURRENCY>[; payTo=…][; chain=…][; token=…]", e.g. "500 USD" or "100000 USDC"; got ${JSON.stringify(header)}.`,
     };
   }
   const amount = Number(match[1]);
