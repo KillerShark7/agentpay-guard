@@ -136,20 +136,33 @@ export function parsePaymentChallengeStrict(header: string): PaymentChallengePar
 }
 
 /**
+ * Canonicalizes an address for hashing: EVM-style `0x` hex addresses are
+ * case-insensitive, so they are lowercased. Other address formats (e.g.
+ * case-sensitive base58) are left untouched.
+ */
+function normalizeAddress(value: string): string {
+  return /^0x[0-9a-fA-F]+$/.test(value) ? value.toLowerCase() : value;
+}
+
+/**
  * Deterministic hash of the challenge's economic terms: amount, currency,
- * payTo, chain, and token (canonical JSON, SHA-256 hex). The raw header
- * string is NOT hashed, so whitespace/alias spelling differences do not
- * change the hash. Used to pin a verified quote and detect drift before
- * signing.
+ * payTo, chain, and token (canonical JSON, SHA-256 hex). Normalization:
+ * - the raw header string is NOT hashed, so whitespace differences do not
+ *   change the hash;
+ * - `network` is parsed as `chain` and `asset` as `token` (aliases produce
+ *   the identical canonical field);
+ * - EVM-style `0x` addresses in `payTo` and `token` are lowercased, so
+ *   checksum-cased retries never trigger a false CHALLENGE_DRIFT.
+ * Used to pin a verified quote and detect drift before signing.
  */
 export function computeChallengeHash(challenge: PaymentChallenge): string {
   const amount = challenge.amount;
   const canonical = JSON.stringify({
     amount: amount?.amount ?? null,
     currency: amount?.currency ?? null,
-    payTo: challenge.payTo ?? null,
+    payTo: challenge.payTo !== undefined ? normalizeAddress(challenge.payTo) : null,
     chain: challenge.chain ?? null,
-    token: challenge.token ?? null,
+    token: challenge.token !== undefined ? normalizeAddress(challenge.token) : null,
   });
   return createHash("sha256").update(canonical).digest("hex");
 }

@@ -417,6 +417,26 @@ describe("X402Adapter", () => {
     }
   });
 
+  test("checksummed vs lowercase 0x addresses and chain/network, token/asset aliases do not trigger false CHALLENGE_DRIFT", async () => {
+    const upstream = await startCapture((_req, res) => sendJson(res, 200, { charged: true }));
+    try {
+      const adapter = new X402Adapter({ upstreamUrl: upstream.url });
+      // Quote verified with checksummed addresses and canonical aliases.
+      const verified = parsePaymentChallenge("500 USD; payTo=0xAbCd; chain=base; token=0xAaBb");
+      const pinned = { ...verified, challengeHash: computeChallengeHash(verified) };
+      // The retry arrives lowercased, using network/asset aliases.
+      const retried = parsePaymentChallenge("500 USD; payTo=0xabcd; network=base; asset=0xaabb");
+      const result = await adapter.charge({
+        request: makePayment(),
+        paymentChallenge: { ...retried, challengeHash: pinned.challengeHash },
+      });
+      assert.equal(result.ok, true, "legitimate retry must not be flagged as drift");
+      assert.equal(upstream.requests.length, 1);
+    } finally {
+      await upstream.close();
+    }
+  });
+
   test("a throwing signer rejects the charge call (never reports ok)", async () => {
     const adapter = new X402Adapter({
       upstreamUrl: "http://127.0.0.1:1",
@@ -765,6 +785,44 @@ describe("challenge validation helpers", () => {
     assert.notEqual(h1, computeChallengeHash({ ...a.challenge, token: "0xUSDC" }));
     assert.notEqual(h1, computeChallengeHash({ ...a.challenge, amount: { amount: 501, currency: "USD" } }));
     assert.notEqual(h1, computeChallengeHash({ ...a.challenge, amount: { amount: 500, currency: "EUR" } }));
+  });
+
+  test("computeChallengeHash normalizes EVM 0x addresses to lowercase and treats aliases identically", () => {
+    const checksummed = parsePaymentChallengeStrict(
+      "500 USD; payTo=0xAbCdEf0123456789aBcDeF0123456789AbCdEf01; chain=base; token=0xAaBbCc00112233445566778899aAbBcCdDeEfF00",
+    );
+    const lowerAliased = parsePaymentChallengeStrict(
+      "500 USD; payTo=0xabcdef0123456789abcdef0123456789abcdef01; network=base; asset=0xaabbcc00112233445566778899aabbccddeeff00",
+    );
+    assert.ok(checksummed.ok && lowerAliased.ok);
+    if (!checksummed.ok || !lowerAliased.ok) return;
+    assert.equal(
+      computeChallengeHash(checksummed.challenge),
+      computeChallengeHash(lowerAliased.challenge),
+      "checksum case and chain/network + token/asset aliases must hash identically",
+    );
+
+    // checkPaymentChallenge on both spellings yields the same pinned hash.
+    const amount = { amount: 500, currency: "USD" };
+    const a = checkPaymentChallenge("500 USD; payTo=0xAbCd; chain=base", amount);
+    const b = checkPaymentChallenge("500 USD; payTo=0xabcd; network=base", amount);
+    assert.ok(a.ok && b.ok);
+    if (a.ok && b.ok) assert.equal(a.challengeHash, b.challengeHash);
+
+    // Non-EVM addresses (case-sensitive base58) are NOT case-folded.
+    const solUpper = parsePaymentChallengeStrict(
+      "500 USD; payTo=So11111111111111111111111111111111111111112",
+    );
+    const solLower = parsePaymentChallengeStrict(
+      "500 USD; payTo=so11111111111111111111111111111111111111112",
+    );
+    assert.ok(solUpper.ok && solLower.ok);
+    if (solUpper.ok && solLower.ok) {
+      assert.notEqual(
+        computeChallengeHash(solUpper.challenge),
+        computeChallengeHash(solLower.challenge),
+      );
+    }
   });
 });
 

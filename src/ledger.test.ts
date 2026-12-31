@@ -1,7 +1,12 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
-import { countsTowardWindow, InMemoryLedger, summarizeWindowSpend } from "./ledger.js";
+import {
+  countsTowardWindow,
+  InMemoryLedger,
+  ReconciliationConflictError,
+  summarizeWindowSpend,
+} from "./ledger.js";
 import type { AuditEntry, PaymentRequest, PolicyDecision } from "./types.js";
 
 function makeEntry(id: string, createdAt: string): AuditEntry {
@@ -240,5 +245,158 @@ describe("InMemoryLedger.finalizeEntry lifecycle guard", () => {
     assert.deepEqual(stale.upstream, { charged: true, receiptId: "rcpt_ok" });
     assert.equal(stale.upstreamStatus, 200);
     assert.deepEqual(await ledger.findById("r1"), stale);
+  });
+});
+
+describe("reconcileEntry (InMemoryLedger)", () => {
+  const T = "2026-06-01T12:00:00.000Z";
+
+  function reservation(id: string, key: string, patch: Partial<AuditEntry> = {}): AuditEntry {
+    const base = makeEntry(id, T);
+    return {
+      ...base,
+      request: { ...base.request, idempotencyKey: key },
+      authState: "pending",
+      settlementState: "none",
+      fulfillmentState: "none",
+      ...patch,
+    };
+  }
+
+  test("resolving an unknown row as settled keeps the budget consumed and stamps evidence + metadata", async () => {
+    const ledger = new InMemoryLedger();
+    await ledger.append({
+      ...reservation("u1", "key-u1"),
+      authState: "signed",
+      settlementState: "unknown",
+      upstreamOk: false,
+    });
+
+    // Settled requires receipt or tx-hash evidence.
+    await assert.rejects(
+      ledger.reconcileEntry({ idempotencyKey: "key-u1", resolution: "settled", reason: "checked" }),
+      /requires paymentReceipt or paymentTxHash/,
+    );
+
+    const reconciled = await ledger.reconcileEntry({
+      idempotencyKey: "key-u1",
+      resolution: "settled",
+      paymentTxHash: "0xdeadbeef",
+      reason: "verified on chain",
+      operator: "ops@example.com",
+    });
+    assert.equal(reconciled.authState, "signed");
+    assert.equal(reconciled.settlementState, "settled");
+    assert.equal(reconciled.fulfillmentState, "none");
+    assert.equal(reconciled.paymentTxHash, "0xdeadbeef");
+    assert.equal(reconciled.reconciledBy, "ops@example.com");
+    assert.equal(reconciled.reconciliationReason, "verified on chain");
+    assert.equal(typeof reconciled.reconciledAt, "string");
+
+    // Budget stays consumed: the settled $10 counts inside the day window.
+    const totals = summarizeWindowSpend(await ledger.list(), "agent_1", "USD", T);
+    assert.equal(totals.day?.amount, 1000);
+    assert.equal((await ledger.list({ unresolved: true })).length, 0);
+  });
+
+  test("settled reconciliation preserves an existing error_after_settlement fulfillment state", async () => {
+    const ledger = new InMemoryLedger();
+    await ledger.append({
+      ...reservation("e1", "key-e1"),
+      authState: "signed",
+      settlementState: "unknown",
+      fulfillmentState: "error_after_settlement",
+    });
+    const reconciled = await ledger.reconcileEntry({
+      idempotencyKey: "key-e1",
+      resolution: "settled",
+      paymentReceipt: "rcpt_late",
+      reason: "receipt arrived late",
+    });
+    assert.equal(reconciled.settlementState, "settled");
+    assert.equal(reconciled.fulfillmentState, "error_after_settlement");
+    assert.equal(reconciled.paymentReceipt, "rcpt_late");
+    assert.equal(reconciled.reconciledBy, "unknown");
+  });
+
+  test("resolving as failed requires a reason and releases the held budget", async () => {
+    const ledger = new InMemoryLedger();
+    await ledger.append(reservation("p1", "key-p1")); // pre-signing reservation (auth pending)
+    assert.equal((await ledger.list({ unresolved: true })).length, 1);
+
+    await assert.rejects(
+      ledger.reconcileEntry({ idempotencyKey: "key-p1", resolution: "failed", reason: "   " }),
+      /requires an explicit reason/,
+    );
+
+    const released = await ledger.reconcileEntry({
+      idempotencyKey: "key-p1",
+      resolution: "failed",
+      reason: "facilitator confirmed no settlement",
+    });
+    assert.equal(released.authState, "signed");
+    assert.equal(released.settlementState, "failed");
+    assert.equal(released.fulfillmentState, "none");
+    assert.equal(released.reconciliationReason, "facilitator confirmed no settlement");
+    assert.deepEqual(summarizeWindowSpend(await ledger.list(), "agent_1", "USD", T), {});
+    assert.equal((await ledger.list({ unresolved: true })).length, 0);
+  });
+
+  test("terminal rows refuse transitions with ReconciliationConflictError", async () => {
+    const ledger = new InMemoryLedger();
+    await ledger.append({
+      ...reservation("s1", "key-s1"),
+      authState: "signed",
+      settlementState: "settled",
+      upstreamOk: true,
+    });
+    await assert.rejects(
+      ledger.reconcileEntry({ idempotencyKey: "key-s1", resolution: "failed", reason: "nope" }),
+      (err: unknown) =>
+        err instanceof ReconciliationConflictError && err.code === "RECONCILIATION_CONFLICT",
+    );
+    assert.equal((await ledger.findById("s1"))?.settlementState, "settled");
+
+    await ledger.append(reservation("f1", "key-f1"));
+    await ledger.reconcileEntry({ idempotencyKey: "key-f1", resolution: "failed", reason: "no settlement" });
+    await assert.rejects(
+      ledger.reconcileEntry({
+        idempotencyKey: "key-f1",
+        resolution: "settled",
+        paymentTxHash: "0xabc",
+        reason: "late",
+      }),
+      ReconciliationConflictError,
+    );
+    assert.equal((await ledger.findById("f1"))?.settlementState, "failed");
+  });
+
+  test("unknown keys are rejected and keys shared across agents disambiguate via agentId", async () => {
+    const ledger = new InMemoryLedger();
+    await assert.rejects(
+      ledger.reconcileEntry({ idempotencyKey: "missing", resolution: "failed", reason: "x" }),
+      /No audit entry found/,
+    );
+
+    await ledger.append(reservation("a1", "shared-key"));
+    const otherAgent = reservation("a2", "shared-key");
+    await ledger.append({
+      ...otherAgent,
+      agentId: "agent_2",
+      request: { ...otherAgent.request, agentId: "agent_2" },
+    });
+
+    await assert.rejects(
+      ledger.reconcileEntry({ idempotencyKey: "shared-key", resolution: "failed", reason: "x" }),
+      /Multiple unresolved entries/,
+    );
+    const resolved = await ledger.reconcileEntry({
+      idempotencyKey: "shared-key",
+      agentId: "agent_2",
+      resolution: "failed",
+      reason: "no settlement for agent_2",
+    });
+    assert.equal(resolved.agentId, "agent_2");
+    assert.equal((await ledger.list({ unresolved: true })).length, 1);
   });
 });

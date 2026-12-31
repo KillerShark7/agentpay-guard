@@ -201,6 +201,12 @@ export interface AuditEntry {
   paymentTxHash?: string;
   /** HTTP status returned by upstream for the settlement attempt (0 = no response). */
   upstreamStatus?: number;
+  /** When an operator explicitly reconciled this stuck row (ISO 8601). */
+  reconciledAt?: string;
+  /** Who reconciled it (`--by`, defaults to "cli" / "unknown"). */
+  reconciledBy?: string;
+  /** Why reconciliation chose its resolution. */
+  reconciliationReason?: string;
   /** When the entry was written (ISO 8601). */
   createdAt: string;
 }

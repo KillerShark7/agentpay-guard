@@ -18,6 +18,12 @@ export interface AuditQuery {
   /** Match entries in this fulfillment state (e.g. `"error_after_settlement"`). */
   fulfillmentState?: FulfillmentState;
   /**
+   * When true, return only unresolved exposures: `outcome = "allowed"` rows
+   * with `settlementState` `pending`/`unknown`, or `authState: "pending"`
+   * (pre-signing reservation). Used by the reconciliation CLI's `--list`.
+   */
+  unresolved?: boolean;
+  /**
    * Inclusive lower bound on `createdAt`. Any valid ISO 8601 timestamp;
    * compared as an instant (UTC epoch), not as a string, so timezone
    * offsets and TIMESTAMPTZ round-trips behave identically across ledgers.
@@ -43,6 +49,16 @@ export class UniqueViolationError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options);
     this.name = "UniqueViolationError";
+  }
+}
+
+/** Raised when a reconciliation would transition an already-terminal row. */
+export class ReconciliationConflictError extends Error {
+  readonly code = "RECONCILIATION_CONFLICT";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "ReconciliationConflictError";
   }
 }
 
@@ -251,6 +267,99 @@ export interface EntryFinalization extends AuditLifecycle {
   upstreamStatus?: number;
 }
 
+/** Target outcome of an operator reconciliation. */
+export type ReconciliationResolution = "settled" | "failed";
+
+/** Operator-supplied resolution of a stuck (`pending` / `unknown`) payment. */
+export interface EntryReconciliation {
+  /** Caller idempotency key of the stuck reservation. */
+  idempotencyKey: string;
+  /**
+   * Optional agent scope. Idempotency keys are unique per agent, not globally;
+   * pass this when more than one unresolved row shares the key.
+   */
+  agentId?: string;
+  /** `"settled"` keeps the budget consumed; `"failed"` releases the held budget. */
+  resolution: ReconciliationResolution;
+  /** Receipt evidence — `"settled"` requires `paymentReceipt` or `paymentTxHash`. */
+  paymentReceipt?: string;
+  /** Tx-hash evidence — `"settled"` requires `paymentReceipt` or `paymentTxHash`. */
+  paymentTxHash?: string;
+  /** Why this resolution was chosen (required; `"failed"` records verified non-settlement). */
+  reason: string;
+  /** Operator identity recorded in `reconciledBy` (defaults to "unknown"). */
+  operator?: string;
+}
+
+/** Validates reconciliation input and returns the trimmed reason / operator. */
+export function validateReconciliation(input: EntryReconciliation): {
+  reason: string;
+  operator: string;
+} {
+  if (input.resolution !== "settled" && input.resolution !== "failed") {
+    throw new Error(`reconcileEntry: resolution must be "settled" or "failed".`);
+  }
+  const reason = typeof input.reason === "string" ? input.reason.trim() : "";
+  if (reason === "") {
+    throw new Error(
+      input.resolution === "failed"
+        ? "reconcileEntry: resolving as failed requires an explicit reason (verified non-settlement)."
+        : "reconcileEntry: reason is required.",
+    );
+  }
+  if (
+    input.resolution === "settled" &&
+    (input.paymentReceipt === undefined || input.paymentReceipt === "") &&
+    (input.paymentTxHash === undefined || input.paymentTxHash === "")
+  ) {
+    throw new Error(
+      "reconcileEntry: resolving as settled requires paymentReceipt or paymentTxHash evidence.",
+    );
+  }
+  const operator =
+    typeof input.operator === "string" && input.operator.trim() !== ""
+      ? input.operator.trim()
+      : "unknown";
+  return { reason, operator };
+}
+
+/**
+ * Applies a validated reconciliation to an in-memory entry (InMemoryLedger).
+ * `PgLedger` performs the equivalent guarded UPDATE; both enforce the same
+ * transition rules:
+ * - allowed only from unresolved rows (`canFinalizeEntry`);
+ * - `settled` → auth signed, settlement settled, budget stays consumed;
+ *   fulfillment stays `error_after_settlement` if already set, else `none`;
+ * - `failed` → auth signed, settlement failed, fulfillment none (budget released);
+ * - evidence is merged (COALESCE-style) and reconciliation metadata stamped.
+ */
+export function applyReconciliation(
+  entry: AuditEntry,
+  input: EntryReconciliation,
+  reason: string,
+  operator: string,
+  reconciledAt: string,
+): void {
+  entry.authState = "signed";
+  if (input.resolution === "settled") {
+    entry.settlementState = "settled";
+    entry.fulfillmentState =
+      entry.fulfillmentState === "error_after_settlement" ? "error_after_settlement" : "none";
+  } else {
+    entry.settlementState = "failed";
+    entry.fulfillmentState = "none";
+  }
+  if (input.paymentReceipt !== undefined && input.paymentReceipt !== "") {
+    entry.paymentReceipt = input.paymentReceipt;
+  }
+  if (input.paymentTxHash !== undefined && input.paymentTxHash !== "") {
+    entry.paymentTxHash = input.paymentTxHash;
+  }
+  entry.reconciledAt = reconciledAt;
+  entry.reconciledBy = operator;
+  entry.reconciliationReason = reason;
+}
+
 /**
  * Storage contract for the audit log. `InMemoryLedger` and `PgLedger` both
  * implement it; methods are async to match a real database.
@@ -294,6 +403,23 @@ export interface AuditLog {
    * entry. Throws if the entry does not exist.
    */
   finalizeEntry(id: string, update: EntryFinalization): Promise<AuditEntry>;
+  /**
+   * Operator exit hatch for stuck rows: resolves an unresolved entry
+   * (`settlementState` `pending`/`unknown`, or a pre-signing reservation with
+   * `settlementState: "none"` + `authState: "pending"`) by idempotency key.
+   *
+   * - `settled` requires `paymentReceipt` or `paymentTxHash`; the row becomes
+   *   signed/settled and the budget stays consumed (fulfillment is preserved
+   *   as `error_after_settlement` when already set, otherwise `none`).
+   * - `failed` requires an explicit `reason` (verified non-settlement); the
+   *   row becomes signed/failed/none and the held budget is released.
+   * - Reconciliation metadata (`reconciledAt`, `reconciledBy`,
+   *   `reconciliationReason`) is stamped on the row.
+   *
+   * Already-terminal rows are never transitioned: a `settled` → `failed` or
+   * `failed` → `settled` attempt rejects with `ReconciliationConflictError`.
+   */
+  reconcileEntry(input: EntryReconciliation): Promise<AuditEntry>;
 }
 
 function defaultLifecycle(outcome: DecisionOutcome, upstreamOk: boolean | undefined): AuditLifecycle {
@@ -389,6 +515,34 @@ export class InMemoryLedger implements AuditLog {
     return entry;
   }
 
+  async reconcileEntry(input: EntryReconciliation): Promise<AuditEntry> {
+    const { reason, operator } = validateReconciliation(input);
+    const candidates = this.entries.filter(
+      (e) =>
+        e.request.idempotencyKey === input.idempotencyKey &&
+        (input.agentId === undefined || e.agentId === input.agentId),
+    );
+    if (candidates.length === 0) {
+      throw new Error(`No audit entry found for idempotency key ${JSON.stringify(input.idempotencyKey)}.`);
+    }
+    const unresolved = candidates.filter(canFinalizeEntry);
+    if (unresolved.length === 0) {
+      const current = candidates[0];
+      throw new ReconciliationConflictError(
+        `Entry for idempotency key ${JSON.stringify(input.idempotencyKey)} is already terminal ` +
+          `(settlementState=${current?.settlementState ?? "unknown"}); refusing transition to ${input.resolution}.`,
+      );
+    }
+    if (unresolved.length > 1) {
+      throw new Error(
+        `Multiple unresolved entries share idempotency key ${JSON.stringify(input.idempotencyKey)}; pass agentId to disambiguate.`,
+      );
+    }
+    const entry = unresolved[0]!;
+    applyReconciliation(entry, input, reason, operator, new Date().toISOString());
+    return entry;
+  }
+
   async list(query: AuditQuery = {}): Promise<AuditEntry[]> {
     // Time bounds are compared as UTC instants (parsed epoch ms), matching
     // PgLedger's TIMESTAMPTZ semantics — never as raw strings. An unparseable
@@ -403,6 +557,7 @@ export class InMemoryLedger implements AuditLog {
       if (query.fulfillmentState !== undefined && e.fulfillmentState !== query.fulfillmentState) {
         return false;
       }
+      if (query.unresolved === true && !isOutstandingExposure(e)) return false;
       if (hasRange) {
         const ts = Date.parse(e.createdAt);
         if (Number.isNaN(ts)) return false;

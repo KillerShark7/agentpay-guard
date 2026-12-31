@@ -309,6 +309,7 @@ describe("multi-process idempotency (PostgreSQL)", { skip: SKIP }, () => {
       findById: (id) => ledgerA.findById(id),
       admitBudget: (input) => ledgerA.admitBudget(input),
       finalizeEntry: (id, update) => ledgerA.finalizeEntry(id, update),
+      reconcileEntry: (input) => ledgerA.reconcileEntry(input),
       findByIdempotencyKey: async (agentId, key) => {
         const result = await ledgerA.findByIdempotencyKey(agentId, key);
         if (armed && result === null && agentId === "agent_23505" && key === "winner-key") {

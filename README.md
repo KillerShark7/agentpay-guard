@@ -102,6 +102,33 @@ If a request carries an `idempotencyKey`, a repeat for the same `agentId` + key 
 
 Concurrent requests with the same key are serialized in-process so only the first reaches upstream.
 
+### Reconciling Stuck Payments
+
+Unresolved exposures — `settlement_state` `pending`/`unknown` rows and pre-signing `auth_state: "pending"` reservations (for example, left behind when a guard process is `SIGKILL`ed mid-payment) — intentionally **never age out** of the rolling spend window. After checking the upstream / chain, an operator resolves them explicitly with the reconcile CLI (`npm run reconcile -- …`; uses `DATABASE_URL`, and `AUDIT_TABLE` if your table is not `audit_entries`):
+
+```sh
+# List every unresolved row with its age in seconds
+DATABASE_URL=postgres://localhost:5432/agentpay_guard npm run reconcile -- --list
+
+# Resolve as settled: requires --tx <hash> or --receipt <id>; budget STAYS consumed
+DATABASE_URL=postgres://localhost:5432/agentpay_guard npm run reconcile -- \
+  --key <idempotencyKey> --status settled --tx 0xabc… --reason "verified on chain" --by ops@example.com
+
+# Resolve as definitively failed: requires --reason; RELEASES the held budget
+DATABASE_URL=postgres://localhost:5432/agentpay_guard npm run reconcile -- \
+  --key <idempotencyKey> --status failed --reason "facilitator confirmed no settlement"
+```
+
+Example `--list` output (empty table prints `No unresolved payments.`):
+
+```
+Unresolved payments (1):
+KEY              AGENT          REQUEST        AMOUNT       AUTH     SETTLEMENT  AGE(s)  AUDIT ID
+sigkill-abc123   agent_sigkill  pay-sigkill-…  100000 USD   pending  none        42      4f2c…
+```
+
+Rules: transitions are allowed only from unresolved states (`settlement_state IN ('pending','unknown')` or `settlement_state = 'none'` with `auth_state = 'pending'`). Already-terminal rows are refused with `RECONCILIATION_CONFLICT` (a `settled` row can never be "reconciled" to `failed` and vice versa). `--status settled` sets `authState = signed`, `settlementState = settled`, keeps `fulfillmentState` as `error_after_settlement` if it was already set (otherwise `none`), and merges `--receipt` / `--tx` into `payment_receipt` / `payment_tx_hash`. `--status failed` sets `settlementState = failed`, `fulfillmentState = none`, releasing the reservation. Every reconciliation stamps `reconciled_at`, `reconciled_by` (`--by`, defaults to `cli`), and `reconciliation_reason` (columns added via `ALTER TABLE … ADD COLUMN IF NOT EXISTS` in `PgLedger.init()`). `--agent <agentId>` disambiguates when two agents share the same idempotency key.
+
 ## Quickstart
 
 Requires Node.js 20+ and npm. No runtime dependencies.
@@ -242,6 +269,8 @@ src/
   demo-agent.ts     simulated autonomous agent
   redact.ts         secret redaction helpers for logs and startup errors
   demo/crash-recovery.ts  self-contained crash-recovery demo (`npm run demo:crash`)
+  cli/reconcile.ts        stuck-payment reconciliation CLI (`npm run reconcile -- …`)
+  cli/guard-process.ts    headless guard runner used by the SIGKILL crash test
   *.test.ts         unit + integration tests (node:test)
 ```
 

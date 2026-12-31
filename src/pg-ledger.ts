@@ -1,13 +1,17 @@
 import pg from "pg";
 import {
+  canFinalizeEntry,
   isUniqueViolationError,
   LARGEST_WINDOW_MS,
+  ReconciliationConflictError,
   summarizeWindowSpend,
   UniqueViolationError,
+  validateReconciliation,
   type AuditLog,
   type AuditQuery,
   type BudgetAdmission,
   type EntryFinalization,
+  type EntryReconciliation,
 } from "./ledger.js";
 import { connectionSecrets, redactSecrets } from "./redact.js";
 import type {
@@ -39,7 +43,10 @@ const COLUMNS = `
   intent_fingerprint,
   payment_receipt,
   payment_tx_hash,
-  upstream_status
+  upstream_status,
+  reconciled_at,
+  reconciled_by,
+  reconciliation_reason
 `;
 
 /** Minimal query surface shared by pg.Pool and pg.PoolClient. */
@@ -82,7 +89,10 @@ CREATE TABLE IF NOT EXISTS ${table} (
   intent_fingerprint TEXT,
   payment_receipt TEXT,
   payment_tx_hash TEXT,
-  upstream_status INTEGER
+  upstream_status INTEGER,
+  reconciled_at TIMESTAMPTZ,
+  reconciled_by TEXT,
+  reconciliation_reason TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ${table}_agent_idempotency_idx
   ON ${table} (agent_id, idempotency_key)
@@ -96,6 +106,9 @@ ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS intent_fingerprint TEXT;
 ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS payment_receipt TEXT;
 ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS payment_tx_hash TEXT;
 ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS upstream_status INTEGER;
+ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS reconciled_at TIMESTAMPTZ;
+ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS reconciled_by TEXT;
+ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS reconciliation_reason TEXT;
 `;
 }
 
@@ -117,6 +130,9 @@ interface AuditRow {
   payment_receipt: string | null;
   payment_tx_hash: string | null;
   upstream_status: number | null;
+  reconciled_at: Date | string | null;
+  reconciled_by: string | null;
+  reconciliation_reason: string | null;
 }
 
 function rowToEntry(row: AuditRow): AuditEntry {
@@ -149,6 +165,9 @@ function rowToEntry(row: AuditRow): AuditEntry {
   if (row.payment_receipt !== null) entry.paymentReceipt = row.payment_receipt;
   if (row.payment_tx_hash !== null) entry.paymentTxHash = row.payment_tx_hash;
   if (row.upstream_status !== null) entry.upstreamStatus = row.upstream_status;
+  if (row.reconciled_at !== null) entry.reconciledAt = new Date(row.reconciled_at).toISOString();
+  if (row.reconciled_by !== null) entry.reconciledBy = row.reconciled_by;
+  if (row.reconciliation_reason !== null) entry.reconciliationReason = row.reconciliation_reason;
   return entry;
 }
 
@@ -281,7 +300,7 @@ export class PgLedger implements AuditLog {
     try {
       await client.query(
         `INSERT INTO ${this.table} (${COLUMNS})
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
         [
           entry.id,
           entry.createdAt,
@@ -300,6 +319,9 @@ export class PgLedger implements AuditLog {
           entry.paymentReceipt ?? null,
           entry.paymentTxHash ?? null,
           entry.upstreamStatus ?? null,
+          entry.reconciledAt ?? null,
+          entry.reconciledBy ?? null,
+          entry.reconciliationReason ?? null,
         ],
       );
     } catch (err) {
@@ -420,6 +442,92 @@ export class PgLedger implements AuditLog {
     return existing;
   }
 
+  /**
+   * Operator reconciliation of a stuck row, keyed by idempotency key.
+   * The UPDATE carries the same unresolved-only guard as `finalizeEntry`:
+   * already-terminal rows (settled/failed) are never transitioned, and a
+   * racing reconciliation loses with a `ReconciliationConflictError`.
+   */
+  async reconcileEntry(input: EntryReconciliation): Promise<AuditEntry> {
+    const { reason, operator } = validateReconciliation(input);
+
+    const candidatesResult =
+      input.agentId !== undefined
+        ? await this.pool.query<AuditRow>(
+            `SELECT ${COLUMNS} FROM ${this.table}
+             WHERE idempotency_key = $1 AND agent_id = $2
+             ORDER BY created_at DESC`,
+            [input.idempotencyKey, input.agentId],
+          )
+        : await this.pool.query<AuditRow>(
+            `SELECT ${COLUMNS} FROM ${this.table}
+             WHERE idempotency_key = $1
+             ORDER BY created_at DESC`,
+            [input.idempotencyKey],
+          );
+    const candidates = candidatesResult.rows.map(rowToEntry);
+    if (candidates.length === 0) {
+      throw new Error(`No audit entry found for idempotency key ${JSON.stringify(input.idempotencyKey)}.`);
+    }
+
+    const unresolved = candidates.filter(canFinalizeEntry);
+    if (unresolved.length === 0) {
+      const current = candidates[0];
+      throw new ReconciliationConflictError(
+        `Entry for idempotency key ${JSON.stringify(input.idempotencyKey)} is already terminal ` +
+          `(settlementState=${current?.settlementState ?? "unknown"}); refusing transition to ${input.resolution}.`,
+      );
+    }
+    if (unresolved.length > 1) {
+      throw new Error(
+        `Multiple unresolved entries share idempotency key ${JSON.stringify(input.idempotencyKey)}; pass agentId to disambiguate.`,
+      );
+    }
+    const target = unresolved[0]!;
+
+    const reconciledAt = new Date().toISOString();
+    const result = await this.pool.query<AuditRow>(
+      `UPDATE ${this.table}
+       SET auth_state = 'signed',
+           settlement_state = $2,
+           fulfillment_state = CASE
+             WHEN $2 = 'settled' THEN
+               CASE WHEN fulfillment_state = 'error_after_settlement'
+                    THEN 'error_after_settlement' ELSE 'none' END
+             ELSE 'none'
+           END,
+           payment_receipt = COALESCE($3, payment_receipt),
+           payment_tx_hash = COALESCE($4, payment_tx_hash),
+           reconciled_at = $5,
+           reconciled_by = $6,
+           reconciliation_reason = $7
+       WHERE id = $1
+         AND (
+           settlement_state IN ('pending', 'unknown')
+           OR (settlement_state = 'none' AND auth_state = 'pending')
+         )
+       RETURNING ${COLUMNS}`,
+      [
+        target.id,
+        input.resolution,
+        input.paymentReceipt !== undefined && input.paymentReceipt !== "" ? input.paymentReceipt : null,
+        input.paymentTxHash !== undefined && input.paymentTxHash !== "" ? input.paymentTxHash : null,
+        reconciledAt,
+        operator,
+        reason,
+      ],
+    );
+    const row = result.rows[0];
+    if (row !== undefined) return rowToEntry(row);
+
+    // Guard matched no row: another reconciliation (or finalization) won the race.
+    const current = await this.findById(target.id);
+    throw new ReconciliationConflictError(
+      `Entry for idempotency key ${JSON.stringify(input.idempotencyKey)} changed concurrently ` +
+        `(settlementState=${current?.settlementState ?? "missing"}); refusing transition to ${input.resolution}.`,
+    );
+  }
+
   async findById(id: string): Promise<AuditEntry | null> {
     const result = await this.pool.query<AuditRow>(
       `SELECT ${COLUMNS} FROM ${this.table} WHERE id = $1`,
@@ -454,6 +562,13 @@ export class PgLedger implements AuditLog {
     if (query.outcome !== undefined) add("outcome = $?", query.outcome);
     if (query.fulfillmentState !== undefined) {
       add("fulfillment_state = $?", query.fulfillmentState);
+    }
+    if (query.unresolved === true) {
+      // Same predicate as `isOutstandingExposure` / `canFinalizeEntry`:
+      // allowed rows with settlement pending/unknown or a pending-auth reservation.
+      conditions.push(
+        "outcome = 'allowed' AND (settlement_state IN ('pending', 'unknown') OR auth_state = 'pending')",
+      );
     }
     if (query.from !== undefined) add("created_at >= $?::timestamptz", query.from);
     if (query.to !== undefined) add("created_at < $?::timestamptz", query.to);

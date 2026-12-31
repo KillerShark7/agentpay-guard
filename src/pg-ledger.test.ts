@@ -3,7 +3,11 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import pg from "pg";
 
-import { isUniqueViolationError, UniqueViolationError } from "./ledger.js";
+import {
+  isUniqueViolationError,
+  ReconciliationConflictError,
+  UniqueViolationError,
+} from "./ledger.js";
 import { PgLedger } from "./pg-ledger.js";
 import type { AuditEntry, DecisionOutcome, PaymentRequest, PolicyDecision } from "./types.js";
 
@@ -168,6 +172,84 @@ describe("PgLedger (PostgreSQL)", { skip: SKIP }, () => {
     assert.equal(reconciled.paymentReceipt, "rcpt_late");
   });
 
+  test("reconcileEntry persists resolution, evidence, and metadata; terminal rows refuse transitions", async () => {
+    // Stuck pre-signing reservation (what a SIGKILLed guard leaves behind).
+    const stuck: AuditEntry = {
+      ...makeEntry({ id: "reconcile-stuck", createdAt: T0, idempotencyKey: "reconcile-key-1" }),
+      authState: "pending",
+      settlementState: "none",
+      fulfillmentState: "none",
+    };
+    await ledger.append(stuck);
+    assert.deepEqual(
+      (await ledger.list({ unresolved: true })).map((e) => e.id),
+      ["reconcile-stuck"],
+    );
+
+    // settled requires evidence.
+    await assert.rejects(
+      ledger.reconcileEntry({ idempotencyKey: "reconcile-key-1", resolution: "settled", reason: "checked" }),
+      /requires paymentReceipt or paymentTxHash/,
+    );
+
+    const settled = await ledger.reconcileEntry({
+      idempotencyKey: "reconcile-key-1",
+      resolution: "settled",
+      paymentTxHash: "0xfeedface",
+      reason: "verified on chain",
+      operator: "ops@example.com",
+    });
+    assert.equal(settled.id, "reconcile-stuck");
+    assert.equal(settled.authState, "signed");
+    assert.equal(settled.settlementState, "settled");
+    assert.equal(settled.fulfillmentState, "none");
+    assert.equal(settled.paymentTxHash, "0xfeedface");
+    assert.equal(settled.reconciledBy, "ops@example.com");
+    assert.equal(settled.reconciliationReason, "verified on chain");
+    assert.equal(typeof settled.reconciledAt, "string");
+    assert.deepEqual(await ledger.findById("reconcile-stuck"), settled);
+
+    // Terminal: settled -> failed is refused with an explicit conflict error.
+    await assert.rejects(
+      ledger.reconcileEntry({ idempotencyKey: "reconcile-key-1", resolution: "failed", reason: "too late" }),
+      (err: unknown) =>
+        err instanceof ReconciliationConflictError && err.code === "RECONCILIATION_CONFLICT",
+    );
+    const still = await ledger.findById("reconcile-stuck");
+    assert.equal(still?.settlementState, "settled");
+    assert.equal(still?.reconciledBy, "ops@example.com");
+    assert.equal((await ledger.list({ unresolved: true })).length, 0);
+
+    // Unknown row -> failed: releases, reconciles metadata, and failed -> settled is refused.
+    const unknownRow: AuditEntry = {
+      ...makeEntry({ id: "reconcile-failed", createdAt: T0, idempotencyKey: "reconcile-key-2" }),
+      authState: "signed",
+      settlementState: "unknown",
+      fulfillmentState: "none",
+      upstreamOk: false,
+    };
+    await ledger.append(unknownRow);
+    const failed = await ledger.reconcileEntry({
+      idempotencyKey: "reconcile-key-2",
+      resolution: "failed",
+      reason: "facilitator confirmed no settlement",
+    });
+    assert.equal(failed.settlementState, "failed");
+    assert.equal(failed.fulfillmentState, "none");
+    assert.equal(failed.reconciledBy, "unknown");
+    assert.equal(failed.reconciliationReason, "facilitator confirmed no settlement");
+    await assert.rejects(
+      ledger.reconcileEntry({
+        idempotencyKey: "reconcile-key-2",
+        resolution: "settled",
+        paymentReceipt: "rcpt_late",
+        reason: "late",
+      }),
+      ReconciliationConflictError,
+    );
+    assert.equal((await ledger.list({ unresolved: true })).length, 0);
+  });
+
   test("connects and queries with custom pool options (statement/connection timeouts)", async () => {
     assert.ok(DATABASE_URL !== undefined && DATABASE_URL !== "", "DATABASE_URL must be set");
     const configured = new PgLedger(DATABASE_URL, {
@@ -253,6 +335,9 @@ describe("PgLedger (PostgreSQL)", { skip: SKIP }, () => {
           "payment_receipt",
           "payment_tx_hash",
           "upstream_status",
+          "reconciled_at",
+          "reconciled_by",
+          "reconciliation_reason",
         ]) {
           assert.ok(names.includes(col), `missing migrated column ${col}`);
         }

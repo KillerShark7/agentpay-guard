@@ -11,7 +11,8 @@
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
     "demo:crash": "tsx src/demo/crash-recovery.ts",
-    "test": "node --import tsx --test src/**/*.test.ts",
+    "reconcile": "tsx src/cli/reconcile.ts",
+    "test": "node --import tsx --test \"src/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "build": "tsc"
   },

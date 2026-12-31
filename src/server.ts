@@ -443,8 +443,12 @@ export function createGuardServer(options: GuardServerOptions): Server {
       }
       if (entry === null) {
         sendJson(res, 409, {
+          code: "PAYMENT_IN_PROGRESS",
           error: "PAYMENT_IN_PROGRESS",
-          message: "An identical payment is still settling; retry shortly.",
+          safeToResubmitPayment: false,
+          nextAction: "CHECK_PAYMENT_STATUS",
+          message:
+            "An identical payment is still in progress or unresolved; check its status or wait for reconciliation before resubmitting.",
         });
         return;
       }
