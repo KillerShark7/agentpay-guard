@@ -145,6 +145,33 @@ sigkill-abc123   agent_sigkill  pay-sigkill-…  100000 USD   pending  none     
 
 Rules: transitions are allowed only from unresolved states (`settlement_state IN ('pending','unknown')` or `settlement_state = 'none'` with `auth_state = 'pending'`). Already-terminal rows are refused with `RECONCILIATION_CONFLICT` (a `settled` row can never be "reconciled" to `failed` and vice versa). `--status settled` sets `authState = signed`, `settlementState = settled`, keeps `fulfillmentState` as `error_after_settlement` if it was already set (otherwise `none`), and merges `--receipt` / `--tx` into `payment_receipt` / `payment_tx_hash`. `--status failed` sets `settlementState = failed`, `fulfillmentState = none`, releasing the reservation. Every reconciliation stamps `reconciled_at`, `reconciled_by` (`--by`, defaults to `cli`), and `reconciliation_reason` (columns added via `ALTER TABLE … ADD COLUMN IF NOT EXISTS` in `PgLedger.init()`). `--agent <agentId>` disambiguates when two agents share the same idempotency key.
 
+## Seller-Side Middleware
+
+`src/middleware/seller.ts` is a zero-dependency seller-side counterpart to the proxy: a `node:http` request guard for paid (x402) API endpoints that **validates inputs BEFORE settling** and **replays saved responses/receipts on dropped-connection retries** instead of double-charging:
+
+```ts
+import { createServer } from "node:http";
+import { createSellerGuard } from "./middleware/seller.js";
+
+const server = createServer(
+  createSellerGuard({
+    validateInput: (req, body) => ({ ok: true }), // return { ok: false, status: 422, body } to reject before any settlement
+    settle: async (req, paymentHeader) => ({ ok: true, paymentTxHash: "0x…", paymentReceipt: "rcpt_…", paymentResponseHeader }),
+    fulfill: async (req, body, settlement) => ({ status: 200, body: { result: "…" } }),
+    // store: optional SellerReceiptStore (defaults to InMemorySellerReceiptStore)
+  }),
+);
+```
+
+Request flow:
+
+1. **Retry key**: `Idempotency-Key` header → else `payment-identifier` → else SHA-256 of the payment credential (`PAYMENT-SIGNATURE`, or legacy `X-Payment`). No credential and no key → `402 PAYMENT_REQUIRED`, nothing runs.
+2. **Replay**: a completed receipt in the store is replayed immediately with `X-Idempotent-Replay: true` and the original `PAYMENT-RESPONSE` header — `settle` and `fulfill` are never called again.
+3. **In-flight**: the same key currently being settled (same process) → `409 PAYMENT_IN_PROGRESS` (`safeToResubmitPayment: false`) rather than double-settling.
+4. **Validate first**: `validateInput` runs before settlement; a rejection (e.g. 400/422) is returned as-is with zero settlement calls and is not cached.
+5. **Settle**: only after validation passes. A failed settlement returns `402 SETTLEMENT_FAILED` without calling `fulfill` (and is not cached, so a retry may settle again).
+6. **Fulfill**: the response is persisted in the `SellerReceiptStore` (pluggable interface; default `InMemorySellerReceiptStore`) along with the `PAYMENT-RESPONSE` / receipt / tx hash. If `fulfill` throws **after settlement succeeded**, a `500` record (`FULFILLMENT_FAILED_AFTER_SETTLEMENT`) carrying the receipt/tx hash and `PAYMENT-RESPONSE` is persisted and returned — retries replay it and can inspect the receipt instead of re-settling.
+
 ## Quickstart
 
 Requires Node.js 20+ and npm. No runtime dependencies.
@@ -288,6 +315,7 @@ src/
   demo/crash-recovery.ts  self-contained crash-recovery demo (`npm run demo:crash`)
   cli/reconcile.ts        stuck-payment reconciliation CLI (`npm run reconcile -- …`)
   cli/guard-process.ts    headless guard runner used by the SIGKILL crash test
+  middleware/seller.ts    seller-side validate-before-settle middleware + receipt stores
   *.test.ts         unit + integration tests (node:test)
 ```
 
