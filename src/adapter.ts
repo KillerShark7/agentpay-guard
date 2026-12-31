@@ -8,12 +8,31 @@ import type { Money, PaymentRequest } from "./types.js";
  * audit entry keeps `upstreamOk: false` and replays stay 502.
  */
 
-/** Parsed metadata from an upstream HTTP 402 response (X-Payment-Required). */
+/**
+ * Parsed metadata from an upstream HTTP 402 response (X-Payment-Required).
+ *
+ * Header grammar:
+ *   "<amount> <CURRENCY>[; payTo=<address>][; chain=<id>][; token=<asset>]"
+ * with `network` accepted as an alias of `chain` and `asset` as an alias of
+ * `token`. The optional pinning parameters are only set when present.
+ */
 export interface PaymentChallenge {
-  /** Raw header value, e.g. "500 USD". */
+  /** Raw header value, e.g. "500 USD; payTo=0xabc; chain=base". */
   header: string;
   /** Parsed amount in minor units when the header matches "<integer> <CURRENCY>". */
   amount?: Money;
+  /** Destination address pinned by the challenge, when present. */
+  payTo?: string;
+  /** Chain / network identifier (e.g. "base", "eip155:8453"), when present. */
+  chain?: string;
+  /** Token / asset contract address, when present. */
+  token?: string;
+  /**
+   * SHA-256 of the canonicalized challenge fields (amount, currency, payTo,
+   * chain, token). Set by `checkPaymentChallenge` (quote-time verification)
+   * and re-verified by `X402Adapter` immediately before signing.
+   */
+  challengeHash?: string;
 }
 
 /** A successfully parsed challenge: the amount is always present and positive. */
@@ -26,7 +45,8 @@ export type ChallengeErrorCode =
   | "CHALLENGE_MALFORMED"
   | "CHALLENGE_INVALID_AMOUNT"
   | "CHALLENGE_CURRENCY_MISMATCH"
-  | "CHALLENGE_AMOUNT_MISMATCH";
+  | "CHALLENGE_AMOUNT_MISMATCH"
+  | "CHALLENGE_PAY_TO_NOT_ALLOWED";
 
 export type PaymentChallengeParseResult =
   | { ok: true; challenge: ParsedPaymentChallenge }
@@ -37,20 +57,36 @@ export type PaymentChallengeParseResult =
     };
 
 const CHALLENGE_PATTERN = /^(-?\d+)\s+([A-Z]{3})$/;
+const CHALLENGE_PARAM_PATTERN = /^([A-Za-z][A-Za-z0-9]*)=([A-Za-z0-9_.:-]+)$/;
+
+/** Parameter keys (lowercased for matching) mapped to canonical challenge fields. */
+const CHALLENGE_PARAM_KEYS: Record<string, "payTo" | "chain" | "token"> = {
+  payto: "payTo",
+  chain: "chain",
+  network: "chain",
+  token: "token",
+  asset: "token",
+};
 
 /**
- * Strictly parses an X-Payment-Required header ("<minor units> <CURRENCY>").
+ * Strictly parses an X-Payment-Required header
+ * ("<minor units> <CURRENCY>[; payTo=…][; chain=…][; token=…]").
  * Unlike `parsePaymentChallenge`, it never silently drops an unparseable
- * amount: malformed headers (`CHALLENGE_MALFORMED`) and non-positive /
- * unsafe amounts (`CHALLENGE_INVALID_AMOUNT`) are distinguished by code.
+ * amount or a malformed pinning parameter: malformed headers
+ * (`CHALLENGE_MALFORMED`) and non-positive / unsafe amounts
+ * (`CHALLENGE_INVALID_AMOUNT`) are distinguished by code. Unknown keys,
+ * duplicate keys (including alias collisions such as chain + network), and
+ * values with unexpected characters are all `CHALLENGE_MALFORMED`.
  */
 export function parsePaymentChallengeStrict(header: string): PaymentChallengeParseResult {
-  const match = CHALLENGE_PATTERN.exec(header.trim());
+  const segments = header.split(";");
+  const amountPart = (segments[0] ?? "").trim();
+  const match = CHALLENGE_PATTERN.exec(amountPart);
   if (match === null) {
     return {
       ok: false,
       code: "CHALLENGE_MALFORMED",
-      message: `X-Payment-Required must look like "<positive integer minor units> <ISO 4217 currency>", e.g. "500 USD"; got ${JSON.stringify(header)}.`,
+      message: `X-Payment-Required must look like "<positive integer minor units> <ISO 4217 currency>[; payTo=…][; chain=…][; token=…]", e.g. "500 USD"; got ${JSON.stringify(header)}.`,
     };
   }
   const amount = Number(match[1]);
@@ -62,7 +98,59 @@ export function parsePaymentChallengeStrict(header: string): PaymentChallengePar
       message: `X-Payment-Required amount must be a positive integer in minor units; got ${JSON.stringify(header)}.`,
     };
   }
-  return { ok: true, challenge: { header, amount: { amount, currency } } };
+
+  const challenge: ParsedPaymentChallenge = { header, amount: { amount, currency } };
+  const seen = new Set<string>();
+  for (const rawSegment of segments.slice(1)) {
+    const param = CHALLENGE_PARAM_PATTERN.exec(rawSegment.trim());
+    if (param === null) {
+      return {
+        ok: false,
+        code: "CHALLENGE_MALFORMED",
+        message: `Malformed X-Payment-Required parameter ${JSON.stringify(rawSegment.trim())} in ${JSON.stringify(header)}.`,
+      };
+    }
+    const key = CHALLENGE_PARAM_KEYS[(param[1] ?? "").toLowerCase()];
+    if (key === undefined) {
+      return {
+        ok: false,
+        code: "CHALLENGE_MALFORMED",
+        message: `Unknown X-Payment-Required parameter "${param[1] ?? ""}" in ${JSON.stringify(header)}.`,
+      };
+    }
+    if (seen.has(key)) {
+      return {
+        ok: false,
+        code: "CHALLENGE_MALFORMED",
+        message: `Duplicate X-Payment-Required parameter for "${key}" in ${JSON.stringify(header)}.`,
+      };
+    }
+    seen.add(key);
+    const value = param[2] ?? "";
+    if (key === "payTo") challenge.payTo = value;
+    else if (key === "chain") challenge.chain = value;
+    else challenge.token = value;
+  }
+  return { ok: true, challenge };
+}
+
+/**
+ * Deterministic hash of the challenge's economic terms: amount, currency,
+ * payTo, chain, and token (canonical JSON, SHA-256 hex). The raw header
+ * string is NOT hashed, so whitespace/alias spelling differences do not
+ * change the hash. Used to pin a verified quote and detect drift before
+ * signing.
+ */
+export function computeChallengeHash(challenge: PaymentChallenge): string {
+  const amount = challenge.amount;
+  const canonical = JSON.stringify({
+    amount: amount?.amount ?? null,
+    currency: amount?.currency ?? null,
+    payTo: challenge.payTo ?? null,
+    chain: challenge.chain ?? null,
+    token: challenge.token ?? null,
+  });
+  return createHash("sha256").update(canonical).digest("hex");
 }
 
 /**
@@ -83,16 +171,25 @@ export interface ChallengeCheckOptions {
    * is accepted; only the currency is enforced.
    */
   strictAmount?: boolean;
+  /**
+   * Optional allowlist of destination addresses (exact string match). When
+   * configured, the challenge MUST pin a `payTo` in this list — a missing or
+   * mismatched `payTo` fails closed with `CHALLENGE_PAY_TO_NOT_ALLOWED`.
+   */
+  allowedPayTo?: readonly string[];
 }
 
 export type ChallengeCheckResult =
-  | { ok: true; challenge: ParsedPaymentChallenge }
+  | { ok: true; challenge: ParsedPaymentChallenge; challengeHash: string }
   | { ok: false; code: ChallengeErrorCode; message: string };
 
 /**
  * Verifies an X-Payment-Required header against the amount the agent is
  * asking to pay. Fails closed on malformed / non-positive values (always),
- * on currency mismatch (always), and on amount mismatch (strict mode only).
+ * on currency mismatch (always), on amount mismatch (strict mode only), and
+ * on `payTo` missing/mismatched when `allowedPayTo` is configured. On
+ * success returns the verified challenge plus its deterministic
+ * `challengeHash`, which should be pinned and re-verified before signing.
  */
 export function checkPaymentChallenge(
   header: string,
@@ -117,7 +214,25 @@ export function checkPaymentChallenge(
       message: `Payment challenge amount ${challenge.amount.amount} does not match payment amount ${requestAmount.amount} ${requestAmount.currency}.`,
     };
   }
-  return { ok: true, challenge };
+  if (options.allowedPayTo !== undefined) {
+    const payTo = challenge.payTo;
+    if (payTo === undefined) {
+      return {
+        ok: false,
+        code: "CHALLENGE_PAY_TO_NOT_ALLOWED",
+        message:
+          "Payment challenge does not pin a payTo destination, but an allowedPayTo list is configured; refusing to sign.",
+      };
+    }
+    if (!options.allowedPayTo.includes(payTo)) {
+      return {
+        ok: false,
+        code: "CHALLENGE_PAY_TO_NOT_ALLOWED",
+        message: `Payment challenge payTo ${payTo} is not in the allowedPayTo list.`,
+      };
+    }
+  }
+  return { ok: true, challenge, challengeHash: computeChallengeHash(challenge) };
 }
 
 /** Everything an adapter needs to settle one allowed payment. */
@@ -140,6 +255,8 @@ export interface AdapterChargeResult {
   body: unknown;
   /** Upstream receipt id, from the X-Payment-Receipt header or the body. */
   paymentReceipt?: string;
+  /** Settlement transaction hash, from the X-Payment-Tx header or the body. */
+  paymentTxHash?: string;
 }
 
 /** A payment rail the guard can settle through. */
@@ -158,6 +275,17 @@ function extractReceipt(response: Response, body: unknown): string | undefined {
     const record = body as Record<string, unknown>;
     if (typeof record["receiptId"] === "string") return record["receiptId"];
     if (typeof record["receipt"] === "string") return record["receipt"];
+  }
+  return undefined;
+}
+
+function extractTxHash(response: Response, body: unknown): string | undefined {
+  const headerTx = response.headers.get("x-payment-tx") ?? response.headers.get("x-transaction-hash");
+  if (headerTx !== null && headerTx !== "") return headerTx;
+  if (typeof body === "object" && body !== null) {
+    const record = body as Record<string, unknown>;
+    if (typeof record["txHash"] === "string") return record["txHash"];
+    if (typeof record["transactionHash"] === "string") return record["transactionHash"];
   }
   return undefined;
 }
@@ -186,6 +314,8 @@ async function postRequest(
     const result: AdapterChargeResult = { ok: response.ok, status: response.status, body };
     const receipt = extractReceipt(response, body);
     if (receipt !== undefined) result.paymentReceipt = receipt;
+    const txHash = extractTxHash(response, body);
+    if (txHash !== undefined) result.paymentTxHash = txHash;
     return result;
   } catch (err) {
     return {
@@ -279,6 +409,7 @@ const demoSigner: X402Signer = (input) => {
     requestId: input.request.id,
     amount: input.request.amount,
     challenge: input.paymentChallenge?.header ?? null,
+    challengeHash: input.paymentChallenge?.challengeHash ?? null,
   });
   return {
     payment: `x402-demo ${Buffer.from(payload, "utf8").toString("base64url")}`,
@@ -317,15 +448,40 @@ export class X402Adapter implements PaymentAdapter {
   }
 
   async charge(input: AdapterChargeInput): Promise<AdapterChargeResult> {
-    const authorization = await this.signer(input);
+    // Pin the challenge before signing: recompute the canonical hash and
+    // compare it with the hash captured when the quote was verified. A
+    // mismatch means the challenge drifted between quote and settlement —
+    // refuse to sign anything and never contact upstream.
+    let challenge = input.paymentChallenge;
+    if (challenge !== undefined) {
+      const computed = computeChallengeHash(challenge);
+      if (challenge.challengeHash !== undefined && challenge.challengeHash !== computed) {
+        return {
+          ok: false,
+          status: 0,
+          body: {
+            error: "CHALLENGE_DRIFT",
+            message:
+              "Payment challenge changed between validation (quote) and settlement; refusing to sign.",
+          },
+        };
+      }
+      challenge = { ...challenge, challengeHash: computed };
+    }
+    const signerInput: AdapterChargeInput =
+      challenge === undefined || challenge === input.paymentChallenge
+        ? input
+        : { ...input, paymentChallenge: challenge };
+
+    const authorization = await this.signer(signerInput);
     const headers: Record<string, string> = {
       [this.paymentHeaderName]: authorization.payment,
     };
     if (authorization.signature !== undefined) {
       headers[this.signatureHeaderName] = authorization.signature;
     }
-    if (input.paymentChallenge !== undefined) {
-      headers["X-Payment-Required"] = input.paymentChallenge.header;
+    if (challenge !== undefined) {
+      headers["X-Payment-Required"] = challenge.header;
     }
     if (input.idempotencyKey !== undefined) {
       headers["Idempotency-Key"] = input.idempotencyKey;

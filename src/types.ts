@@ -114,6 +114,31 @@ export interface PolicyDecision {
 }
 
 // ---------------------------------------------------------------------------
+// Payment lifecycle states (three-state tracking on every audit entry)
+// ---------------------------------------------------------------------------
+
+/** Authorization state: was this payment's authorization rejected, signed, or still pending? */
+export type AuthState = "pending" | "signed" | "rejected";
+
+/**
+ * Settlement state: did funds move at the payment rail?
+ * - `none`    — never attempted (blocked before settlement)
+ * - `pending` — reserved/in-flight (counts toward the budget while held)
+ * - `settled` — upstream settled the payment (receipt/tx present, or 2xx)
+ * - `failed`  — definitive failure (explicit non-2xx with no settlement evidence)
+ * - `unknown` — ambiguous outcome (network error/timeout after sending); treated
+ *               as spent, fail-closed, until reconciled
+ */
+export type SettlementState = "none" | "pending" | "settled" | "failed" | "unknown";
+
+/**
+ * Fulfillment state: did the paid resource actually get delivered?
+ * `error_after_settlement` flags "paid but failed" discrepancies: settlement
+ * succeeded (receipt/tx present) yet the response was an error (e.g. 500/422).
+ */
+export type FulfillmentState = "none" | "delivered" | "error_after_settlement";
+
+// ---------------------------------------------------------------------------
 // Audit log
 // ---------------------------------------------------------------------------
 
@@ -157,6 +182,12 @@ export interface AuditEntry {
    * `upstreamOk === false` do not count toward rolling spend windows.
    */
   upstreamOk?: boolean;
+  /** Authorization lifecycle state (absent on legacy entries). */
+  authState?: AuthState;
+  /** Settlement lifecycle state; `"pending"` marks an active budget reservation. */
+  settlementState?: SettlementState;
+  /** Fulfillment lifecycle state; `"error_after_settlement"` marks "paid but failed". */
+  fulfillmentState?: FulfillmentState;
   /** When the entry was written (ISO 8601). */
   createdAt: string;
 }

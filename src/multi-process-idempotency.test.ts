@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import pg from "pg";
 
-import { createAuditEntry } from "./ledger.js";
+import { createAuditEntry, type AuditLog } from "./ledger.js";
 import { PgLedger } from "./pg-ledger.js";
 import { evaluatePolicy } from "./policy.js";
 import { createGuardServer } from "./server.js";
@@ -272,56 +272,81 @@ describe("multi-process idempotency (PostgreSQL)", { skip: SKIP }, () => {
     assert.equal(rows.rows[0]?.n, 1);
   });
 
-  test("a 23505 raised while settling is converted into a replay of the winning entry, not a 500", async () => {
-    // Deterministic interleaving: while server A is awaiting settlement,
-    // "another process" (ledgerB) inserts the winning row for the same key.
+  test("a 23505 race at budget admission is converted into a replay of the winning entry, not a 500", async () => {
+    // Deterministic interleaving: server A completes its initial idempotency
+    // lookup (no row yet); before A's admission transaction inserts the
+    // reservation, "another process" (ledgerB) commits the winning row for
+    // the same (agentId, idempotencyKey). A's admitBudget then hits 23505 on
+    // the unique index and must replay the winner instead of failing with 500.
     const payment = makePayment({
       id: "req_loser",
       agentId: "agent_23505",
       idempotencyKey: "winner-key",
     });
 
-    let winnerEntry: AuditEntry | undefined;
-    onChargeHook = async () => {
-      const winnerRequest: PaymentRequest = makePayment({
-        id: "req_winner",
-        agentId: "agent_23505",
-        idempotencyKey: "winner-key",
-      });
-      const winnerDecision = evaluatePolicy(winnerRequest, RULES, { now: "2026-01-01T00:00:00.000Z" });
-      assert.equal(winnerDecision.outcome, "allowed");
-      winnerEntry = createAuditEntry(
-        winnerRequest,
-        winnerDecision,
-        { charged: true, receiptId: "rcpt_winner" },
-        true,
-      );
-      await ledgerB.append(winnerEntry);
+    const winnerRequest: PaymentRequest = makePayment({
+      id: "req_winner",
+      agentId: "agent_23505",
+      idempotencyKey: "winner-key",
+    });
+    const winnerDecision = evaluatePolicy(winnerRequest, RULES, { now: "2026-01-01T00:00:00.000Z" });
+    assert.equal(winnerDecision.outcome, "allowed");
+    const winnerEntry = createAuditEntry(
+      winnerRequest,
+      winnerDecision,
+      { charged: true, receiptId: "rcpt_winner" },
+      true,
+    );
+
+    // Thin proxy over ledgerA: the FIRST idempotency lookup (which returns
+    // null) triggers the competing insert on ledgerB, as if another process
+    // won the race in that window. Later lookups (after A's 23505) hit the
+    // winner row through ledgerA.
+    let armed = true;
+    const racingLedger: AuditLog = {
+      append: (entry) => ledgerA.append(entry),
+      list: (query) => ledgerA.list(query),
+      findById: (id) => ledgerA.findById(id),
+      admitBudget: (input) => ledgerA.admitBudget(input),
+      finalizeEntry: (id, update) => ledgerA.finalizeEntry(id, update),
+      findByIdempotencyKey: async (agentId, key) => {
+        const result = await ledgerA.findByIdempotencyKey(agentId, key);
+        if (armed && result === null && agentId === "agent_23505" && key === "winner-key") {
+          armed = false;
+          await ledgerB.append(winnerEntry);
+        }
+        return result;
+      },
     };
 
-    // Server A already passed its initial idempotency lookup (no row yet),
-    // settles, then its append hits 23505 on the unique index.
-    const res = await postPay(urlA, payment);
-    assert.equal(res.status, 200, "loser must get a replay, not a 500");
-    assert.equal(res.headers.get("x-idempotent-replay"), "true");
+    const racingServer = createGuardServer({ rules: RULES, ledger: racingLedger, upstreamUrl });
+    const racingUrl = await listen(racingServer);
+    try {
+      const res = await postPay(racingUrl, payment);
+      assert.equal(res.status, 200, "loser must get a replay, not a 500");
+      assert.equal(res.headers.get("x-idempotent-replay"), "true");
 
-    const body = (await res.json()) as PayBody;
-    assert.ok(winnerEntry !== undefined, "hook must have inserted the winner");
-    assert.equal(body.replayed, true);
-    assert.equal(body.auditId, winnerEntry.id);
-    assert.deepEqual(body.upstream, winnerEntry.upstream);
-    assert.equal(body.upstream?.receiptId, "rcpt_winner");
-    assert.equal(body.decision?.requestId, "req_winner");
-    assert.deepEqual(Object.keys(body).sort(), ["auditId", "decision", "replayed", "upstream"]);
+      const body = (await res.json()) as PayBody;
+      assert.equal(body.replayed, true);
+      assert.equal(body.auditId, winnerEntry.id);
+      assert.deepEqual(body.upstream, winnerEntry.upstream);
+      assert.equal(body.upstream?.receiptId, "rcpt_winner");
+      assert.equal(body.decision?.requestId, "req_winner");
+      assert.deepEqual(Object.keys(body).sort(), ["auditId", "decision", "replayed", "upstream"]);
+      assert.equal(actualCharges, 0, "the loser must never settle upstream");
 
-    // Only the winner's row exists — the loser's entry was never written.
-    const rows = await admin.query<{ id: string }>(
-      `SELECT id FROM ${TABLE} WHERE agent_id = $1 AND idempotency_key = $2`,
-      ["agent_23505", "winner-key"],
-    );
-    assert.deepEqual(
-      rows.rows.map((r) => r.id),
-      [winnerEntry.id],
-    );
+      // Only the winner's row exists — the loser's entry was never written.
+      const rows = await admin.query<{ id: string }>(
+        `SELECT id FROM ${TABLE} WHERE agent_id = $1 AND idempotency_key = $2`,
+        ["agent_23505", "winner-key"],
+      );
+      assert.deepEqual(
+        rows.rows.map((r) => r.id),
+        [winnerEntry.id],
+      );
+    } finally {
+      racingServer.closeAllConnections();
+      await closeServer(racingServer);
+    }
   });
 });

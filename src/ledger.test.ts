@@ -1,7 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
-import { InMemoryLedger } from "./ledger.js";
+import { countsTowardWindow, InMemoryLedger, summarizeWindowSpend } from "./ledger.js";
 import type { AuditEntry, PaymentRequest, PolicyDecision } from "./types.js";
 
 function makeEntry(id: string, createdAt: string): AuditEntry {
@@ -99,5 +99,71 @@ describe("InMemoryLedger.list time bounds", () => {
     const ledger = await seed();
     assert.deepEqual(await ledger.list({ from: "not-a-date" }), []);
     assert.deepEqual(await ledger.list({ to: "not-a-date" }), []);
+  });
+});
+
+describe("countsTowardWindow / summarizeWindowSpend", () => {
+  const NOW = "2026-06-01T12:00:00.000Z";
+  const minutesAgo = (minutes: number): string =>
+    new Date(Date.parse(NOW) - minutes * 60_000).toISOString();
+  const stateful = (id: string, createdAt: string, patch: Partial<AuditEntry>): AuditEntry => ({
+    ...makeEntry(id, createdAt),
+    ...patch,
+  });
+
+  test("settled, unknown, and pending count; failed, none, and blocked do not", () => {
+    const cases: Array<[Partial<AuditEntry>, boolean]> = [
+      [{ settlementState: "settled" }, true],
+      [{ settlementState: "unknown" }, true],
+      [{ settlementState: "pending" }, true],
+      [{ settlementState: "failed" }, false],
+      [{ settlementState: "none" }, false],
+      [{ outcome: "blocked", settlementState: "none" }, false],
+      [{ outcome: "blocked", settlementState: "settled" }, false], // blocked never counts
+      [{}, true], // legacy entry without lifecycle fields: counted
+      [{ upstreamOk: false }, false], // legacy failure: not counted
+      [{ upstreamOk: true }, true],
+    ];
+    for (const [patch, expected] of cases) {
+      assert.equal(
+        countsTowardWindow(stateful("e", NOW, patch)),
+        expected,
+        JSON.stringify(patch),
+      );
+    }
+  });
+
+  test("sums only budget-consuming entries in the right agent, currency, and window", () => {
+    const entries: AuditEntry[] = [
+      stateful("settled", minutesAgo(30), { settlementState: "settled", amount: { amount: 1000, currency: "USD" } }),
+      stateful("pending", minutesAgo(20), { settlementState: "pending", amount: { amount: 400, currency: "USD" } }),
+      stateful("unknown", minutesAgo(10), { settlementState: "unknown", amount: { amount: 200, currency: "USD" } }),
+      stateful("failed", minutesAgo(5), { settlementState: "failed", amount: { amount: 9999, currency: "USD" } }),
+      stateful("eur", minutesAgo(5), { settlementState: "settled", amount: { amount: 777, currency: "EUR" } }),
+      stateful("other-agent", minutesAgo(5), {
+        agentId: "agent_2",
+        settlementState: "settled",
+        amount: { amount: 555, currency: "USD" },
+      }),
+      // 26 hours ago: outside day/hour, inside week/month.
+      stateful("older", minutesAgo(26 * 60), { settlementState: "settled", amount: { amount: 300, currency: "USD" } }),
+      // Slightly "future-dated" relative to NOW (e.g. a concurrent request's
+      // reservation created milliseconds later): must still count (fail-closed).
+      stateful("future", new Date(Date.parse(NOW) + 60_000).toISOString(), {
+        settlementState: "settled",
+        amount: { amount: 888, currency: "USD" },
+      }),
+    ];
+    const totals = summarizeWindowSpend(entries, "agent_1", "USD", NOW);
+    assert.equal(totals.hour?.amount, 2488); // 1000 + 400 + 200 + 888 (future-dated counts)
+    assert.equal(totals.day?.amount, 2488); // 26h-old entry excluded from day
+    assert.equal(totals.week?.amount, 2788); // + 300
+    assert.equal(totals.month?.amount, 2788);
+    assert.equal(totals.hour?.currency, "USD");
+  });
+
+  test("windows with no budget-consuming entries are omitted", () => {
+    const entries = [stateful("failed", minutesAgo(1), { settlementState: "failed" })];
+    assert.deepEqual(summarizeWindowSpend(entries, "agent_1", "USD", NOW), {});
   });
 });

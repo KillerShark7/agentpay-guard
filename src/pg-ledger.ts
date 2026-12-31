@@ -1,16 +1,23 @@
 import pg from "pg";
 import {
   isUniqueViolationError,
+  LARGEST_WINDOW_MS,
+  summarizeWindowSpend,
   UniqueViolationError,
   type AuditLog,
   type AuditQuery,
+  type BudgetAdmission,
+  type EntryFinalization,
 } from "./ledger.js";
 import { connectionSecrets, redactSecrets } from "./redact.js";
 import type {
   AuditEntry,
+  AuthState,
   DecisionOutcome,
+  FulfillmentState,
   PaymentRequest,
   PolicyDecision,
+  SettlementState,
 } from "./types.js";
 
 const { Pool } = pg;
@@ -25,8 +32,16 @@ const COLUMNS = `
   upstream_ok,
   request,
   decision,
-  upstream
+  upstream,
+  auth_state,
+  settlement_state,
+  fulfillment_state
 `;
+
+/** Minimal query surface shared by pg.Pool and pg.PoolClient. */
+interface Queryable {
+  query(text: string, values?: unknown[]): Promise<unknown>;
+}
 
 const DEFAULT_TABLE_NAME = "audit_entries";
 /**
@@ -37,7 +52,13 @@ const DEFAULT_TABLE_NAME = "audit_entries";
  */
 const TABLE_NAME_PATTERN = /^[a-z_][a-z0-9_]*$/;
 
-/** Idempotent DDL for a validated table name; index names are scoped to the table. */
+/**
+ * Idempotent DDL for a validated table name; index names are scoped to the
+ * table. The lifecycle state columns are part of CREATE TABLE for fresh
+ * databases and added with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` so
+ * tables created before the lifecycle states existed migrate in place
+ * (old rows keep NULL states and are read back without those fields).
+ */
 function schemaSql(table: string): string {
   return `
 CREATE TABLE IF NOT EXISTS ${table} (
@@ -50,13 +71,19 @@ CREATE TABLE IF NOT EXISTS ${table} (
   upstream_ok BOOLEAN,
   request JSONB NOT NULL,
   decision JSONB NOT NULL,
-  upstream JSONB
+  upstream JSONB,
+  auth_state TEXT,
+  settlement_state TEXT,
+  fulfillment_state TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ${table}_agent_idempotency_idx
   ON ${table} (agent_id, idempotency_key)
   WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ${table}_agent_created_idx
   ON ${table} (agent_id, created_at DESC);
+ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS auth_state TEXT;
+ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS settlement_state TEXT;
+ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS fulfillment_state TEXT;
 `;
 }
 
@@ -71,6 +98,9 @@ interface AuditRow {
   request: PaymentRequest;
   decision: PolicyDecision;
   upstream: unknown;
+  auth_state: string | null;
+  settlement_state: string | null;
+  fulfillment_state: string | null;
 }
 
 function rowToEntry(row: AuditRow): AuditEntry {
@@ -90,9 +120,15 @@ function rowToEntry(row: AuditRow): AuditEntry {
     createdAt: new Date(row.created_at).toISOString(),
   };
   // SQL NULL means the field was omitted on the original entry
-  // (blocked entries have neither upstream nor upstreamOk).
+  // (blocked entries have neither upstream nor upstreamOk; legacy rows have
+  // no lifecycle states).
   if (row.upstream_ok !== null) entry.upstreamOk = row.upstream_ok;
   if (row.upstream !== null) entry.upstream = row.upstream;
+  if (row.auth_state !== null) entry.authState = row.auth_state as AuthState;
+  if (row.settlement_state !== null) entry.settlementState = row.settlement_state as SettlementState;
+  if (row.fulfillment_state !== null) {
+    entry.fulfillmentState = row.fulfillment_state as FulfillmentState;
+  }
   return entry;
 }
 
@@ -215,13 +251,17 @@ export class PgLedger implements AuditLog {
   }
 
   async append(entry: AuditEntry): Promise<void> {
+    await this.insertEntry(this.pool, entry);
+  }
+
+  private async insertEntry(client: Queryable, entry: AuditEntry): Promise<void> {
     const idempotencyKey = entry.request.idempotencyKey ?? null;
     const upstreamOk = entry.upstreamOk ?? null;
     const upstream = entry.upstream === undefined ? null : JSON.stringify(entry.upstream);
     try {
-      await this.pool.query(
+      await client.query(
         `INSERT INTO ${this.table} (${COLUMNS})
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
         [
           entry.id,
           entry.createdAt,
@@ -233,6 +273,9 @@ export class PgLedger implements AuditLog {
           JSON.stringify(entry.request),
           JSON.stringify(entry.decision),
           upstream,
+          entry.authState ?? null,
+          entry.settlementState ?? null,
+          entry.fulfillmentState ?? null,
         ],
       );
     } catch (err) {
@@ -246,6 +289,78 @@ export class PgLedger implements AuditLog {
       }
       throw err;
     }
+  }
+
+  /**
+   * Atomic budget check + reservation: one transaction holds a per-principal
+   * advisory lock (`pg_advisory_xact_lock(hashtext('budget:' || agentId))`),
+   * reads window spend from committed rows (which includes `pending`
+   * reservations), lets `plan` decide, and inserts the entry it returns.
+   * Concurrent requests for the same agent block on the lock and therefore
+   * see each other's reservations before writing — no overspend. A rolling
+   * "unknown" or "pending" outcome keeps counting; a definitively "failed"
+   * settlement stops counting (the reservation is released).
+   */
+  async admitBudget(input: BudgetAdmission): Promise<AuditEntry> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        `budget:${input.agentId}`,
+      ]);
+
+      const from = new Date(Date.parse(input.now) - LARGEST_WINDOW_MS).toISOString();
+      const result = await client.query<AuditRow>(
+        `SELECT ${COLUMNS} FROM ${this.table}
+         WHERE agent_id = $1 AND outcome = 'allowed' AND created_at >= $2::timestamptz`,
+        [input.agentId, from],
+      );
+      const spentInWindow = summarizeWindowSpend(
+        result.rows.map(rowToEntry),
+        input.agentId,
+        input.currency,
+        input.now,
+      );
+      const entry = input.plan(spentInWindow);
+
+      await this.insertEntry(client, entry);
+      await client.query("COMMIT");
+      return entry;
+    } catch (err) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // Connection is already broken; surface the original error instead.
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async finalizeEntry(id: string, update: EntryFinalization): Promise<AuditEntry> {
+    const upstream = update.upstream === undefined ? null : JSON.stringify(update.upstream);
+    const result = await this.pool.query<AuditRow>(
+      `UPDATE ${this.table}
+       SET upstream = $2,
+           upstream_ok = $3,
+           auth_state = $4,
+           settlement_state = $5,
+           fulfillment_state = $6
+       WHERE id = $1
+       RETURNING ${COLUMNS}`,
+      [
+        id,
+        upstream,
+        update.upstreamOk,
+        update.authState,
+        update.settlementState,
+        update.fulfillmentState,
+      ],
+    );
+    const row = result.rows[0];
+    if (row === undefined) throw new Error(`Audit entry ${id} not found for finalization.`);
+    return rowToEntry(row);
   }
 
   async findById(id: string): Promise<AuditEntry | null> {
@@ -280,6 +395,9 @@ export class PgLedger implements AuditLog {
     if (query.agentId !== undefined) add("agent_id = $?", query.agentId);
     if (query.merchantId !== undefined) add("merchant_id = $?", query.merchantId);
     if (query.outcome !== undefined) add("outcome = $?", query.outcome);
+    if (query.fulfillmentState !== undefined) {
+      add("fulfillment_state = $?", query.fulfillmentState);
+    }
     if (query.from !== undefined) add("created_at >= $?::timestamptz", query.from);
     if (query.to !== undefined) add("created_at < $?::timestamptz", query.to);
 

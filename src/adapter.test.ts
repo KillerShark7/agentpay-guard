@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 
 import {
   checkPaymentChallenge,
+  computeChallengeHash,
   HttpChargeAdapter,
   parsePaymentChallenge,
   parsePaymentChallengeStrict,
@@ -319,7 +320,12 @@ describe("X402Adapter", () => {
       assert.ok(call !== undefined);
       assert.deepEqual(call.request, request);
       assert.equal(call.idempotencyKey, "idem-s");
-      assert.deepEqual(call.paymentChallenge, challenge);
+      // The adapter pins the challenge before signing by attaching the
+      // deterministic challengeHash (same canonical fields as `challenge`).
+      assert.deepEqual(call.paymentChallenge, {
+        ...challenge,
+        challengeHash: computeChallengeHash(challenge),
+      });
 
       const seen = upstream.requests[0];
       assert.ok(seen !== undefined);
@@ -373,6 +379,42 @@ describe("X402Adapter", () => {
     const result = await adapter.charge({ request: makePayment() });
     assert.equal(result.ok, false);
     assert.equal(result.status, 0);
+  });
+
+  test("refuses to sign when the challenge drifted (challengeHash mismatch): no signer call, no upstream request", async () => {
+    const upstream = await startCapture((_req, res) => sendJson(res, 200, { charged: true }));
+    try {
+      const calls: AdapterChargeInput[] = [];
+      const adapter = new X402Adapter({
+        upstreamUrl: upstream.url,
+        signer: (input) => {
+          calls.push(input);
+          return { payment: "should-not-happen" };
+        },
+      });
+
+      const verified = parsePaymentChallenge("500 USD; payTo=0xgood; chain=base");
+      const pinned = { ...verified, challengeHash: computeChallengeHash(verified) };
+      // Simulate drift: the destination is swapped after the quote was verified.
+      const drifted = { ...pinned, payTo: "0xattacker" };
+
+      const result = await adapter.charge({ request: makePayment(), paymentChallenge: drifted });
+      assert.equal(result.ok, false);
+      assert.equal(result.status, 0);
+      assert.equal((result.body as { error?: string }).error, "CHALLENGE_DRIFT");
+      assert.equal(calls.length, 0, "signer must not run on drift");
+      assert.equal(upstream.requests.length, 0, "upstream must not be contacted on drift");
+
+      // The untouched, correctly pinned challenge signs and settles.
+      const ok = await adapter.charge({ request: makePayment(), paymentChallenge: pinned });
+      assert.equal(ok.ok, true);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.paymentChallenge?.challengeHash, pinned.challengeHash);
+      assert.equal(upstream.requests.length, 1);
+      assert.equal(headerValue(upstream.requests[0] as CapturedRequest, "x-payment-required"), pinned.header);
+    } finally {
+      await upstream.close();
+    }
   });
 
   test("a throwing signer rejects the charge call (never reports ok)", async () => {
@@ -613,6 +655,108 @@ describe("challenge validation helpers", () => {
     if (strictOk.ok) {
       assert.deepEqual(strictOk.challenge, { header: "500 USD", amount: usd500 });
     }
+  });
+
+  test("parses optional payTo, chain/network, and token/asset pinning parameters", () => {
+    const parsed = parsePaymentChallengeStrict(
+      "500 USD; payTo=0xAbC123; chain=base; token=0xUSDC0001",
+    );
+    assert.equal(parsed.ok, true);
+    if (parsed.ok) {
+      assert.deepEqual(parsed.challenge, {
+        header: "500 USD; payTo=0xAbC123; chain=base; token=0xUSDC0001",
+        amount: { amount: 500, currency: "USD" },
+        payTo: "0xAbC123",
+        chain: "base",
+        token: "0xUSDC0001",
+      });
+    }
+
+    // `network` is an alias of `chain`; `asset` is an alias of `token`.
+    const aliases = parsePaymentChallengeStrict(
+      "500 USD; payTo=addr1; network=eip155:8453; asset=USDC",
+    );
+    assert.equal(aliases.ok, true);
+    if (aliases.ok) {
+      assert.equal(aliases.challenge.payTo, "addr1");
+      assert.equal(aliases.challenge.chain, "eip155:8453");
+      assert.equal(aliases.challenge.token, "USDC");
+    }
+
+    // Parameters are optional and absent keys are not added to the challenge.
+    const bare = parsePaymentChallengeStrict("500 USD");
+    assert.equal(bare.ok, true);
+    if (bare.ok) {
+      assert.deepEqual(Object.keys(bare.challenge).sort(), ["amount", "header"]);
+    }
+  });
+
+  test("rejects malformed, unknown, or duplicate pinning parameters with CHALLENGE_MALFORMED", () => {
+    for (const bad of [
+      "500 USD; foo=bar", // unknown parameter
+      "500 USD; payTo", // missing '='
+      "500 USD; payTo=", // empty value
+      "500 USD; payTo=0x abc", // space inside value
+      "500 USD; payTo=0xabc;", // trailing empty segment
+      "500 USD; payTo=a; payTo=b", // duplicate key
+      "500 USD; chain=base; network=base", // alias collision
+      "500 USD; token=usdc; asset=usdc", // alias collision
+    ]) {
+      const parsed = parsePaymentChallengeStrict(bad);
+      assert.equal(parsed.ok, false, JSON.stringify(bad));
+      if (!parsed.ok) assert.equal(parsed.code, "CHALLENGE_MALFORMED", JSON.stringify(bad));
+    }
+  });
+
+  test("checkPaymentChallenge enforces allowedPayTo: missing or mismatched payTo fails closed", () => {
+    const amount = { amount: 500, currency: "USD" };
+
+    const good = checkPaymentChallenge("500 USD; payTo=0xgood; chain=base", amount, {
+      allowedPayTo: ["0xgood", "0xother"],
+    });
+    assert.equal(good.ok, true);
+    if (good.ok) {
+      assert.equal(good.challenge.payTo, "0xgood");
+      assert.equal(good.challenge.chain, "base");
+      assert.match(good.challengeHash, /^[0-9a-f]{64}$/);
+      assert.equal(good.challengeHash, computeChallengeHash(good.challenge));
+    }
+
+    const mismatch = checkPaymentChallenge("500 USD; payTo=0xbad; chain=base", amount, {
+      allowedPayTo: ["0xgood"],
+    });
+    assert.equal(mismatch.ok, false);
+    if (!mismatch.ok) assert.equal(mismatch.code, "CHALLENGE_PAY_TO_NOT_ALLOWED");
+
+    // Configured allowlist + challenge with no payTo at all -> fail closed.
+    const missing = checkPaymentChallenge("500 USD; chain=base", amount, {
+      allowedPayTo: ["0xgood"],
+    });
+    assert.equal(missing.ok, false);
+    if (!missing.ok) assert.equal(missing.code, "CHALLENGE_PAY_TO_NOT_ALLOWED");
+
+    // No allowlist configured -> any (or no) payTo is accepted.
+    assert.equal(checkPaymentChallenge("500 USD; payTo=0xanything", amount).ok, true);
+    assert.equal(checkPaymentChallenge("500 USD", amount).ok, true);
+  });
+
+  test("computeChallengeHash is deterministic over canonical fields and ignores header spelling", () => {
+    const a = parsePaymentChallengeStrict("500 USD; payTo=0xgood; chain=base");
+    const b = parsePaymentChallengeStrict(" 500 USD ;  payTo=0xgood ; network=base ");
+    assert.ok(a.ok && b.ok);
+    if (!a.ok || !b.ok) return;
+
+    const h1 = computeChallengeHash(a.challenge);
+    const h2 = computeChallengeHash(b.challenge);
+    assert.equal(h1, h2, "same economic terms => same hash regardless of header text");
+    assert.match(h1, /^[0-9a-f]{64}$/);
+
+    // Any change to amount, currency, payTo, chain, or token changes the hash.
+    assert.notEqual(h1, computeChallengeHash({ ...a.challenge, payTo: "0xevil" }));
+    assert.notEqual(h1, computeChallengeHash({ ...a.challenge, chain: "ethereum" }));
+    assert.notEqual(h1, computeChallengeHash({ ...a.challenge, token: "0xUSDC" }));
+    assert.notEqual(h1, computeChallengeHash({ ...a.challenge, amount: { amount: 501, currency: "USD" } }));
+    assert.notEqual(h1, computeChallengeHash({ ...a.challenge, amount: { amount: 500, currency: "EUR" } }));
   });
 });
 
@@ -878,6 +1022,92 @@ describe("guard challenge negotiation", () => {
       assert.equal(replayBody.replayed, true);
       assert.equal(replayBody.auditId, body.auditId);
       assert.equal(upstream.requests.filter((r) => r.method === "POST").length, 1);
+    } finally {
+      guard.closeAllConnections();
+      await closeServer(guard);
+      await upstream.close();
+    }
+  });
+
+  test("allowedPayTo pins the destination: mismatched or missing payTo is rejected before signing", async () => {
+    const upstream = await startCapture((_req, res) =>
+      sendJson(res, 200, { charged: true, receiptId: "rcpt_pinned" }),
+    );
+    const ledger = new InMemoryLedger();
+    const signerCalls: AdapterChargeInput[] = [];
+    const guard = createGuardServer({
+      rules: GUARD_RULES,
+      ledger,
+      upstreamUrl: upstream.url,
+      adapter: new X402Adapter({
+        upstreamUrl: upstream.url,
+        signer: (input) => {
+          signerCalls.push(input);
+          return { payment: "pinned-pay", signature: "pinned-sig" };
+        },
+      }),
+      allowedPayTo: ["0xgood"],
+    });
+    const guardUrl = await listen(guard);
+    try {
+      // Destination not on the allowlist -> blocked fail-closed.
+      const bad = await postPayWithChallenge(
+        guardUrl,
+        makePayment({ id: "req_bad_payto", amount: { amount: 500, currency: "USD" } }),
+        "500 USD; payTo=0xbad; chain=base",
+      );
+      assert.equal(bad.status, 403);
+      const badBody = (await bad.json()) as ChallengePayBody;
+      assert.equal(badBody.decision?.code, "CHALLENGE_PAY_TO_NOT_ALLOWED");
+      assert.equal(badBody.decision?.ruleId, null);
+
+      // Challenge without payTo -> blocked fail-closed (destination unverifiable).
+      const missing = await postPayWithChallenge(
+        guardUrl,
+        makePayment({ id: "req_missing_payto", amount: { amount: 500, currency: "USD" } }),
+        "500 USD; chain=base",
+      );
+      assert.equal(missing.status, 403);
+      assert.equal(
+        ((await missing.json()) as ChallengePayBody).decision?.code,
+        "CHALLENGE_PAY_TO_NOT_ALLOWED",
+      );
+
+      // Neither blocked attempt reached the signer or upstream.
+      assert.equal(upstream.requests.length, 0);
+      assert.equal(signerCalls.length, 0);
+
+      // Pinned payTo -> verified, signed with the challengeHash, settled.
+      const header = "500 USD; payTo=0xgood; chain=base";
+      const good = await postPayWithChallenge(
+        guardUrl,
+        makePayment({ id: "req_good_payto", amount: { amount: 500, currency: "USD" } }),
+        header,
+      );
+      assert.equal(good.status, 200);
+      assert.equal(upstream.requests.length, 1);
+      assert.equal(headerValue(upstream.requests[0] as CapturedRequest, "x-payment-required"), header);
+      assert.equal(signerCalls.length, 1);
+      const signedChallenge = signerCalls[0]?.paymentChallenge;
+      assert.equal(signedChallenge?.payTo, "0xgood");
+      assert.equal(signedChallenge?.chain, "base");
+      const parsedHeader = parsePaymentChallengeStrict(header);
+      assert.ok(parsedHeader.ok);
+      if (parsedHeader.ok) {
+        assert.equal(signedChallenge?.challengeHash, computeChallengeHash(parsedHeader.challenge));
+      }
+
+      // Ledger: blocked rows are rejected/none/none; the good one is settled/delivered.
+      const byRequest = new Map((await ledger.list()).map((e) => [e.requestId, e]));
+      for (const id of ["req_bad_payto", "req_missing_payto"]) {
+        assert.equal(byRequest.get(id)?.outcome, "blocked");
+        assert.equal(byRequest.get(id)?.authState, "rejected");
+        assert.equal(byRequest.get(id)?.settlementState, "none");
+        assert.equal(byRequest.get(id)?.fulfillmentState, "none");
+      }
+      assert.equal(byRequest.get("req_good_payto")?.authState, "signed");
+      assert.equal(byRequest.get("req_good_payto")?.settlementState, "settled");
+      assert.equal(byRequest.get("req_good_payto")?.fulfillmentState, "delivered");
     } finally {
       guard.closeAllConnections();
       await closeServer(guard);

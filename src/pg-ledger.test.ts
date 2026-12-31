@@ -128,6 +128,99 @@ describe("PgLedger (PostgreSQL)", { skip: SKIP }, () => {
     assert.equal(count.rows[0]?.n, 1);
   });
 
+  test("init() migrates a pre-lifecycle table in place (ADD COLUMN IF NOT EXISTS) and lifecycle states round-trip", async () => {
+    assert.ok(DATABASE_URL !== undefined && DATABASE_URL !== "", "DATABASE_URL must be set");
+    const legacyTable = "pg_ledger_legacy_entries";
+    await admin.query(`DROP TABLE IF EXISTS ${legacyTable}`);
+    try {
+      // Old schema: no auth_state / settlement_state / fulfillment_state columns.
+      await admin.query(`
+        CREATE TABLE ${legacyTable} (
+          id TEXT PRIMARY KEY,
+          created_at TIMESTAMPTZ NOT NULL,
+          agent_id TEXT NOT NULL,
+          merchant_id TEXT NOT NULL,
+          outcome TEXT NOT NULL,
+          idempotency_key TEXT,
+          upstream_ok BOOLEAN,
+          request JSONB NOT NULL,
+          decision JSONB NOT NULL,
+          upstream JSONB
+        );
+      `);
+      // A legacy row written before the lifecycle columns existed.
+      const legacy = makeEntry({ id: "legacy-row", createdAt: T0 });
+      await admin.query(
+        `INSERT INTO ${legacyTable} (id, created_at, agent_id, merchant_id, outcome, request, decision)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [
+          legacy.id,
+          legacy.createdAt,
+          legacy.agentId,
+          legacy.merchantId,
+          legacy.outcome,
+          JSON.stringify(legacy.request),
+          JSON.stringify(legacy.decision),
+        ],
+      );
+
+      const migrated = new PgLedger(DATABASE_URL, { tableName: legacyTable });
+      try {
+        await migrated.init(); // ALTER TABLE ... ADD COLUMN IF NOT EXISTS inside the advisory-lock transaction
+
+        const cols = await admin.query<{ column_name: string }>(
+          `SELECT column_name FROM information_schema.columns WHERE table_name = $1`,
+          [legacyTable],
+        );
+        const names = cols.rows.map((r) => r.column_name);
+        for (const col of ["auth_state", "settlement_state", "fulfillment_state"]) {
+          assert.ok(names.includes(col), `missing migrated column ${col}`);
+        }
+
+        // Legacy row still reads back without lifecycle keys (NULL columns omitted).
+        const old = await migrated.findById("legacy-row");
+        assert.ok(old !== null);
+        assert.equal(old.authState, undefined);
+        assert.equal(old.settlementState, undefined);
+        assert.equal(old.fulfillmentState, undefined);
+
+        // New rows persist and round-trip lifecycle states.
+        const pending: AuditEntry = {
+          ...makeEntry({ id: "new-pending", createdAt: T0 }),
+          authState: "signed",
+          settlementState: "pending",
+          fulfillmentState: "none",
+        };
+        await migrated.append(pending);
+        const read = await migrated.findById("new-pending");
+        assert.equal(read?.authState, "signed");
+        assert.equal(read?.settlementState, "pending");
+        assert.equal(read?.fulfillmentState, "none");
+
+        // finalizeEntry transitions the reservation to its final states.
+        const finalized = await migrated.finalizeEntry("new-pending", {
+          upstream: { charged: true, receiptId: "rcpt_1" },
+          upstreamOk: true,
+          authState: "signed",
+          settlementState: "settled",
+          fulfillmentState: "error_after_settlement",
+        });
+        assert.equal(finalized.settlementState, "settled");
+        assert.equal(finalized.fulfillmentState, "error_after_settlement");
+        assert.equal(finalized.upstreamOk, true);
+        assert.deepEqual(finalized.upstream, { charged: true, receiptId: "rcpt_1" });
+        assert.deepEqual(await migrated.findById("new-pending"), finalized);
+
+        // Re-running init() on the migrated table stays idempotent.
+        await migrated.init();
+      } finally {
+        await migrated.close();
+      }
+    } finally {
+      await admin.query(`DROP TABLE IF EXISTS ${legacyTable}`);
+    }
+  });
+
   test("append + findById round-trips an allowed entry with upstream and upstreamOk", async () => {
     const entry = makeEntry({
       id: "entry-1",

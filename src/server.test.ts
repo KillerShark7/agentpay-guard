@@ -670,6 +670,239 @@ describe("GET /audit", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Three-state payment lifecycle (authState / settlementState / fulfillmentState)
+// ---------------------------------------------------------------------------
+
+describe("payment lifecycle states", () => {
+  test("settled allowed payments are signed/settled/delivered; blocked ones are rejected/none/none", async () => {
+    const h = await startHarness();
+    try {
+      assert.equal((await postPay(h.guardUrl, makePayment({ id: "req_ok" }))).status, 200);
+      assert.equal(
+        (await postPay(h.guardUrl, makePayment({ id: "req_big", amount: { amount: 3000, currency: "USD" } }))).status,
+        403,
+      );
+
+      const byRequest = new Map((await h.ledger.list()).map((e) => [e.requestId, e]));
+      const ok = byRequest.get("req_ok");
+      assert.equal(ok?.authState, "signed");
+      assert.equal(ok?.settlementState, "settled");
+      assert.equal(ok?.fulfillmentState, "delivered");
+
+      const blocked = byRequest.get("req_big");
+      assert.equal(blocked?.authState, "rejected");
+      assert.equal(blocked?.settlementState, "none");
+      assert.equal(blocked?.fulfillmentState, "none");
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("a plain upstream 500 (no settlement evidence) is signed/failed/none and releases budget", async () => {
+    const upstream = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "TEMPORARY_FAILURE" }));
+      });
+    });
+    const upstreamUrl = await listen(upstream);
+    const h = await startHarness({ upstreamUrl });
+    try {
+      const res = await postPay(h.guardUrl, makePayment({ id: "req_500", amount: { amount: 2500, currency: "USD" } }));
+      assert.equal(res.status, 502);
+      const entry = (await h.ledger.list())[0];
+      assert.equal(entry?.authState, "signed");
+      assert.equal(entry?.settlementState, "failed");
+      assert.equal(entry?.fulfillmentState, "none");
+      assert.equal(entry?.upstreamOk, false);
+
+      // Failed settlement released the reservation: two $25 payments still fit the $50 day.
+      const ok = (await postPay(h.guardUrl, makePayment({ id: "req_ok", amount: { amount: 2500, currency: "USD" } }))).status;
+      // (upstream 500s again -> 502, but the policy decision proves budget was available.)
+      assert.equal(ok, 502);
+      const body = await readJson<PayBody>(await postPay(h.guardUrl, makePayment({ id: "req_ok2", amount: { amount: 2500, currency: "USD" } })));
+      assert.equal(body.decision?.code, "ALLOWED");
+    } finally {
+      await h.close();
+      upstream.closeAllConnections();
+      await closeServer(upstream);
+    }
+  });
+
+  test("non-2xx with a receipt is 'paid but failed' (settled + error_after_settlement) and still consumes the window", async () => {
+    const upstream = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const payment = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id?: string };
+        if (payment.id === "req_fulfil_err") {
+          // Funds settled (receipt present) but fulfillment failed.
+          res.writeHead(422, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "FULFILLMENT_FAILED", receiptId: "rcpt_partial" }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ charged: true, receiptId: `rcpt_${payment.id}` }));
+      });
+    });
+    const upstreamUrl = await listen(upstream);
+    const h = await startHarness({ upstreamUrl });
+    try {
+      const payment = makePayment({
+        id: "req_fulfil_err",
+        amount: { amount: 2500, currency: "USD" },
+        idempotencyKey: "err-1",
+      });
+      const res = await postPay(h.guardUrl, payment);
+      assert.equal(res.status, 502);
+      const body = await readJson<PayBody>(res);
+      assert.equal(body.error, "UPSTREAM_ERROR");
+      assert.equal(body.decision?.outcome, "allowed");
+
+      const entry = (await h.ledger.list())[0];
+      assert.ok(entry !== undefined);
+      assert.equal(entry.outcome, "allowed");
+      assert.equal(entry.upstreamOk, false);
+      assert.equal(entry.authState, "signed");
+      assert.equal(entry.settlementState, "settled");
+      assert.equal(entry.fulfillmentState, "error_after_settlement");
+      assert.deepEqual(entry.upstream, { error: "FULFILLMENT_FAILED", receiptId: "rcpt_partial" });
+
+      // Funds moved, so the $25 still counts toward the day window:
+      // one more $25 fits exactly; one cent more is blocked.
+      assert.equal(
+        (await postPay(h.guardUrl, makePayment({ id: "req_next", amount: { amount: 2500, currency: "USD" } }))).status,
+        200,
+      );
+      const over = await postPay(h.guardUrl, makePayment({ id: "req_over", amount: { amount: 1, currency: "USD" } }));
+      assert.equal(over.status, 403);
+      assert.equal((await readJson<PayBody>(over)).decision?.code, "EXCEEDS_WINDOW_LIMIT");
+
+      // ?fulfillmentState=error_after_settlement surfaces the discrepancy.
+      const flagged = await fetch(`${h.guardUrl}/audit?fulfillmentState=error_after_settlement`);
+      assert.equal(flagged.status, 200);
+      const flaggedEntries = await readJson<AuditEntry[]>(flagged);
+      assert.equal(flaggedEntries.length, 1);
+      assert.equal(flaggedEntries[0]?.requestId, "req_fulfil_err");
+      const delivered = await readJson<AuditEntry[]>(
+        await fetch(`${h.guardUrl}/audit?fulfillmentState=delivered`),
+      );
+      assert.equal(delivered.length, 1);
+      assert.equal(
+        (await fetch(`${h.guardUrl}/audit?fulfillmentState=bogus`)).status,
+        400,
+      );
+
+      // Replay of the paid-but-failed entry keeps 502 + replay header.
+      const replay = await postPay(h.guardUrl, payment);
+      assert.equal(replay.status, 502);
+      assert.equal(replay.headers.get("x-idempotent-replay"), "true");
+      assert.equal((await readJson<PayBody>(replay)).auditId, body.auditId);
+    } finally {
+      await h.close();
+      upstream.closeAllConnections();
+      await closeServer(upstream);
+    }
+  });
+
+  test("a tx hash header on a 500 response also marks error_after_settlement", async () => {
+    const upstream = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(500, { "content-type": "application/json", "x-payment-tx": "0xdeadbeef" });
+        res.end(JSON.stringify({ error: "UPSTREAM_INTERNAL" }));
+      });
+    });
+    const upstreamUrl = await listen(upstream);
+    const h = await startHarness({ upstreamUrl });
+    try {
+      const res = await postPay(h.guardUrl, makePayment({ id: "req_tx", amount: { amount: 1000, currency: "USD" } }));
+      assert.equal(res.status, 502);
+      const entry = (await h.ledger.list())[0];
+      assert.equal(entry?.settlementState, "settled");
+      assert.equal(entry?.fulfillmentState, "error_after_settlement");
+    } finally {
+      await h.close();
+      upstream.closeAllConnections();
+      await closeServer(upstream);
+    }
+  });
+
+  test("a network failure (no response) is settlementState unknown and holds the budget fail-closed", async () => {
+    const h = await startHarness({ upstreamUrl: "http://127.0.0.1:1" });
+    try {
+      const first = await postPay(h.guardUrl, makePayment({ id: "req_unknown_1", amount: { amount: 2500, currency: "USD" } }));
+      assert.equal(first.status, 502);
+      const entry = (await h.ledger.list())[0];
+      assert.equal(entry?.authState, "signed");
+      assert.equal(entry?.settlementState, "unknown");
+      assert.equal(entry?.fulfillmentState, "none");
+      assert.equal(entry?.upstreamOk, false);
+
+      // Unknown holds the reservation: $25 + $25 fills the day, one cent more is blocked.
+      const second = await postPay(h.guardUrl, makePayment({ id: "req_unknown_2", amount: { amount: 2500, currency: "USD" } }));
+      assert.equal(second.status, 502);
+      assert.equal((await readJson<PayBody>(second)).decision?.code, "ALLOWED");
+
+      const over = await postPay(h.guardUrl, makePayment({ id: "req_unknown_3", amount: { amount: 1, currency: "USD" } }));
+      assert.equal(over.status, 403);
+      assert.equal((await readJson<PayBody>(over)).decision?.code, "EXCEEDS_WINDOW_LIMIT");
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Atomic budget reservation (no concurrent overspend)
+// ---------------------------------------------------------------------------
+
+describe("atomic budget reservation", () => {
+  test("concurrent payments cannot both pass the remaining rolling window (InMemoryLedger)", async () => {
+    const h = await startHarness();
+    try {
+      // Prior settled spend: $25 of the $50 day window -> $25 remaining.
+      const seed = await postPay(h.guardUrl, makePayment({ id: "req_seed", amount: { amount: 2500, currency: "USD" } }));
+      assert.equal(seed.status, 200);
+
+      // Two concurrent $20 payments (different ids and keys): each fits alone
+      // (2500 + 2000 <= 5000) but together they would overspend (6500). The
+      // reservation inserted by the first admitBudget must block the second.
+      const [resA, resB] = await Promise.all([
+        postPay(
+          h.guardUrl,
+          makePayment({ id: "req_race_a", amount: { amount: 2000, currency: "USD" }, idempotencyKey: "budget-a" }),
+        ),
+        postPay(
+          h.guardUrl,
+          makePayment({ id: "req_race_b", amount: { amount: 2000, currency: "USD" }, idempotencyKey: "budget-b" }),
+        ),
+      ]);
+
+      const statuses = [resA.status, resB.status].sort((x, y) => x - y);
+      assert.deepEqual(statuses, [200, 403]);
+      const loser = resA.status === 403 ? resA : resB;
+      assert.equal((await readJson<PayBody>(loser)).decision?.code, "EXCEEDS_WINDOW_LIMIT");
+
+      // Total settled spend is $45, never $65.
+      const allowed = await h.ledger.list({ agentId: "agent_1", outcome: "allowed" });
+      const settledTotal = allowed
+        .filter((e) => e.settlementState === "settled")
+        .reduce((sum, e) => sum + e.amount.amount, 0);
+      assert.equal(settledTotal, 4500);
+      assert.equal(
+        allowed.filter((e) => e.settlementState === "pending").length,
+        0,
+        "no reservation may be left pending",
+      );
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // GET /audit authentication (AUDIT_BEARER_TOKEN / authToken)
 // ---------------------------------------------------------------------------
 

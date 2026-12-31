@@ -8,6 +8,7 @@ import {
 import {
   checkPaymentChallenge,
   HttpChargeAdapter,
+  type AdapterChargeResult,
   type PaymentAdapter,
   type PaymentChallenge,
 } from "./adapter.js";
@@ -15,6 +16,7 @@ import { evaluatePolicy } from "./policy.js";
 import {
   createAuditEntry,
   isUniqueViolationError,
+  type AuditLifecycle,
   type AuditLog,
   type AuditQuery,
 } from "./ledger.js";
@@ -27,7 +29,6 @@ import type {
   PaymentRequest,
   PolicyDecision,
   PolicyRule,
-  SpendWindow,
 } from "./types.js";
 
 export interface GuardServerOptions {
@@ -48,6 +49,13 @@ export interface GuardServerOptions {
    * Default false: only the challenge currency is enforced.
    */
   strictChallengeAmount?: boolean;
+  /**
+   * Optional allowlist of x402 destination addresses. When configured, an
+   * `X-Payment-Required` challenge must pin a `payTo` in this list (exact
+   * match) or the payment is blocked with `CHALLENGE_PAY_TO_NOT_ALLOWED`;
+   * a challenge without `payTo` also fails closed.
+   */
+  allowedPayTo?: readonly string[];
   /**
    * Audit bearer token (`AUDIT_BEARER_TOKEN`). When set to a non-empty
    * string, `GET /audit` requires `Authorization: Bearer <token>` and
@@ -90,17 +98,37 @@ function isAuthorized(req: IncomingMessage, expectedToken: string): boolean {
   return timingSafeEqual(presented, expected);
 }
 
-const WINDOW_MS: Record<SpendWindow, number> = {
-  hour: 60 * 60 * 1000,
-  day: 24 * 60 * 60 * 1000,
-  week: 7 * 24 * 60 * 60 * 1000,
-  month: 30 * 24 * 60 * 60 * 1000, // rolling 30 days
-};
-const SPEND_WINDOWS = Object.keys(WINDOW_MS) as SpendWindow[];
-/** Lookback of the largest window; bounds the ledger query in computeSpentInWindow. */
-const LARGEST_WINDOW_MS = WINDOW_MS.month;
-
 const MAX_BODY_BYTES = 1_000_000;
+/** How long a duplicate request waits for an in-flight reservation to finalize. */
+const PENDING_POLL_INTERVAL_MS = 25;
+const PENDING_WAIT_TIMEOUT_MS = 5_000;
+
+/**
+ * Maps an adapter settlement result to the three lifecycle states:
+ * - 2xx → settled + delivered;
+ * - non-2xx WITH settlement evidence (receipt or tx hash in the response) →
+ *   settled + `error_after_settlement` ("paid but failed" — the budget stays
+ *   consumed because funds moved);
+ * - network error / timeout (status 0) → `unknown` (fail-closed: budget stays
+ *   reserved until reconciled);
+ * - explicit non-2xx with no settlement evidence → `failed` (reservation released).
+ */
+function lifecycleForSettlement(settlement: AdapterChargeResult): AuditLifecycle {
+  if (settlement.ok) {
+    return { authState: "signed", settlementState: "settled", fulfillmentState: "delivered" };
+  }
+  if (settlement.paymentReceipt !== undefined || settlement.paymentTxHash !== undefined) {
+    return {
+      authState: "signed",
+      settlementState: "settled",
+      fulfillmentState: "error_after_settlement",
+    };
+  }
+  if (settlement.status === 0) {
+    return { authState: "signed", settlementState: "unknown", fulfillmentState: "none" };
+  }
+  return { authState: "signed", settlementState: "failed", fulfillmentState: "none" };
+}
 
 class HttpError extends Error {
   constructor(
@@ -237,65 +265,13 @@ function parsePaymentRequest(raw: unknown): PaymentRequest {
   return request;
 }
 
-// --- Rolling window spend ---------------------------------------------------
-
-/**
- * Sums prior settled spend for `agentId` in `currency` within each rolling
- * window ending at `nowIso`.
- *
- * - Only `outcome === "allowed"` entries whose upstream charge succeeded
- *   (`upstreamOk !== false`) count. Blocked attempts, challenge rejections,
- *   and allowed-but-failed settlements never consume budget.
- * - The ledger query is bounded with `from` to the largest window (month),
- *   so history older than a month is never loaded and cost stays flat as an
- *   agent's history grows.
- * - Every bound check compares UTC epoch milliseconds parsed from ISO 8601
- *   timestamps — never raw strings — so offsets (e.g. `+02:00`) and
- *   PostgreSQL TIMESTAMPTZ round-trips cannot introduce timezone drift.
- *   Entries dated in the future are ignored.
- * - Windows with no matching entries are omitted (policy treats them as 0).
- */
-async function computeSpentInWindow(
-  ledger: AuditLog,
-  agentId: string,
-  currency: string,
-  nowIso: string,
-): Promise<Partial<Record<SpendWindow, Money>>> {
-  const nowMs = Date.parse(nowIso);
-  const from = new Date(nowMs - LARGEST_WINDOW_MS).toISOString();
-  const allowed = await ledger.list({ agentId, outcome: "allowed", from });
-
-  // Pre-filter once: settled, same currency, valid timestamp not in the future.
-  const settled: Array<{ ts: number; amount: number }> = [];
-  for (const entry of allowed) {
-    if (entry.upstreamOk === false) continue;
-    if (entry.amount.currency !== currency) continue;
-    const ts = Date.parse(entry.createdAt);
-    if (Number.isNaN(ts) || ts > nowMs) continue;
-    settled.push({ ts, amount: entry.amount.amount });
-  }
-
-  const totals: Partial<Record<SpendWindow, Money>> = {};
-  for (const window of SPEND_WINDOWS) {
-    const cutoff = nowMs - WINDOW_MS[window];
-    let sum = 0;
-    let count = 0;
-    for (const entry of settled) {
-      if (entry.ts < cutoff) continue;
-      sum += entry.amount;
-      count += 1;
-    }
-    if (count > 0) totals[window] = { amount: sum, currency };
-  }
-  return totals;
-}
-
 // --- Server factory ---------------------------------------------------------
 
 export function createGuardServer(options: GuardServerOptions): Server {
   const { rules, ledger, upstreamUrl } = options;
   const adapter: PaymentAdapter = options.adapter ?? new HttpChargeAdapter(upstreamUrl);
   const strictChallengeAmount = options.strictChallengeAmount ?? false;
+  const allowedPayTo = options.allowedPayTo;
   const auditAuthToken =
     options.authToken !== undefined && options.authToken !== "" ? options.authToken : undefined;
   const payAuthToken =
@@ -374,9 +350,45 @@ export function createGuardServer(options: GuardServerOptions): Server {
   }
 
   /**
+   * Replays a cached entry. If the entry is still a `pending` reservation
+   * (another request — possibly in another process — is mid-settlement),
+   * polls the ledger until it finalizes, then replays the final entry.
+   * Answers 409 PAYMENT_IN_PROGRESS if it does not finalize within the wait
+   * budget.
+   */
+  async function replayWhenFinal(res: ServerResponse, initial: AuditEntry): Promise<void> {
+    let entry: AuditEntry | null = initial;
+    if (initial.settlementState === "pending") {
+      const key = initial.request.idempotencyKey;
+      const deadline = Date.now() + PENDING_WAIT_TIMEOUT_MS;
+      entry = null;
+      if (key !== undefined) {
+        for (;;) {
+          const fresh = await ledger.findByIdempotencyKey(initial.agentId, key);
+          if (fresh === null || fresh.settlementState !== "pending") {
+            entry = fresh;
+            break;
+          }
+          if (Date.now() >= deadline) break;
+          await new Promise<void>((resolve) => setTimeout(resolve, PENDING_POLL_INTERVAL_MS));
+        }
+      }
+      if (entry === null) {
+        sendJson(res, 409, {
+          error: "PAYMENT_IN_PROGRESS",
+          message: "An identical payment is still settling; retry shortly.",
+        });
+        return;
+      }
+    }
+    sendReplay(res, entry);
+  }
+
+  /**
    * Records a blocked decision in the audit ledger and responds 403 (or
    * replays the winner's entry when another process recorded this
    * idempotency key first). Blocked entries never consume window budget.
+   * Used for challenge rejections, which are decided before budget admission.
    */
   async function recordBlockedAndRespond(
     request: PaymentRequest,
@@ -387,8 +399,8 @@ export function createGuardServer(options: GuardServerOptions): Server {
     const winner = await appendOrFindWinner(request, entry);
     if (winner !== null) {
       // Another process recorded this idempotency key first; replay its
-      // (blocked) decision instead of writing a duplicate.
-      sendReplay(res, winner);
+      // decision instead of writing a duplicate.
+      await replayWhenFinal(res, winner);
       return;
     }
     sendJson(res, 403, { decision, auditId: entry.id });
@@ -401,14 +413,17 @@ export function createGuardServer(options: GuardServerOptions): Server {
   ): Promise<void> {
     const now = new Date().toISOString();
 
-    // 0. Challenge verification: when the caller forwarded the upstream's
-    // X-Payment-Required header from a 402, verify it against the amount the
-    // agent is asking to pay. Anything ambiguous fails closed BEFORE the
-    // policy engine or the adapter runs — nothing is signed or settled.
+    // 0. Challenge verification (quote check): when the caller forwarded the
+    // upstream's X-Payment-Required header from a 402, verify it against the
+    // amount the agent is asking to pay, pin `payTo` when an allowlist is
+    // configured, and capture the deterministic challengeHash. Anything
+    // ambiguous fails closed BEFORE policy evaluation, budget reservation,
+    // or signing. X402Adapter re-verifies the hash immediately before signing.
     let paymentChallenge: PaymentChallenge | undefined;
     if (challengeHeader !== undefined) {
       const checked = checkPaymentChallenge(challengeHeader, request.amount, {
         strictAmount: strictChallengeAmount,
+        allowedPayTo,
       });
       if (!checked.ok) {
         const challengeDecision: PolicyDecision = {
@@ -422,48 +437,82 @@ export function createGuardServer(options: GuardServerOptions): Server {
         await recordBlockedAndRespond(request, challengeDecision, res);
         return;
       }
-      paymentChallenge = checked.challenge;
+      paymentChallenge = { ...checked.challenge, challengeHash: checked.challengeHash };
     }
 
-    const spentInWindow = await computeSpentInWindow(ledger, request.agentId, request.amount.currency, now);
-    const decision = evaluatePolicy(request, rules, { now, spentInWindow });
+    // 1. Atomically evaluate policy against fresh spend AND reserve budget.
+    // The ledger serializes this per agent (PgLedger: transaction +
+    // advisory lock), so two concurrent payments cannot both pass the same
+    // rolling-window limit. `plan` returns a blocked entry (403) or an
+    // allowed entry in `settlementState: "pending"` — the reservation, which
+    // counts toward the window until `finalizeEntry` settles or releases it.
+    let decision: PolicyDecision | undefined;
+    let admitted: AuditEntry;
+    try {
+      admitted = await ledger.admitBudget({
+        agentId: request.agentId,
+        currency: request.amount.currency,
+        now,
+        plan: (spentInWindow) => {
+          const d = evaluatePolicy(request, rules, { now, spentInWindow });
+          decision = d;
+          if (d.outcome === "blocked") return createAuditEntry(request, d);
+          return createAuditEntry(request, d, undefined, undefined, {
+            authState: "signed",
+            settlementState: "pending",
+            fulfillmentState: "none",
+          });
+        },
+      });
+    } catch (err) {
+      // Lost an idempotency race inside the reservation transaction: replay
+      // the winner's entry (waiting for it to finalize if still pending).
+      const key = request.idempotencyKey;
+      if (key !== undefined && isUniqueViolationError(err)) {
+        const winner = await ledger.findByIdempotencyKey(request.agentId, key);
+        if (winner !== null) {
+          await replayWhenFinal(res, winner);
+          return;
+        }
+      }
+      throw err;
+    }
+    if (decision === undefined) throw new Error("admitBudget did not invoke plan.");
 
-    if (decision.outcome === "blocked") {
-      await recordBlockedAndRespond(request, decision, res);
+    if (admitted.outcome === "blocked") {
+      sendJson(res, 403, { decision, auditId: admitted.id });
       return;
     }
 
-    // Settle through the payment adapter first so the audit entry captures
-    // the upstream receipt (or the error payload if settlement failed).
-    // Blocked payments never reach the adapter, so `upstream` is absent.
-    // A failed settlement leaves the policy decision untouched: entry
-    // outcome stays "allowed" with upstreamOk: false.
+    // 2. Settle through the payment adapter. The amount is already reserved
+    // in the ledger; blocked payments never reach the adapter, so `upstream`
+    // is absent on them. A failed settlement leaves the policy decision
+    // untouched: entry outcome stays "allowed" with upstreamOk: false, and
+    // the lifecycle states record whether money actually moved.
     const settlement = await adapter.charge({
       request,
       idempotencyKey: request.idempotencyKey,
       ...(paymentChallenge !== undefined ? { paymentChallenge } : {}),
     });
-    const entry = createAuditEntry(request, decision, settlement.body, settlement.ok);
-    const winner = await appendOrFindWinner(request, entry);
-    if (winner !== null) {
-      // Lost a cross-process race: another instance inserted this
-      // (agentId, idempotencyKey) while we were settling. Discard our own
-      // result and replay the winner's stored response. (Adapters forward
-      // Idempotency-Key, so a dedupe-aware upstream charges only once.)
-      sendReplay(res, winner);
-      return;
-    }
+
+    // 3. Finalize the reservation: settled+delivered, settled+error after
+    // settlement ("paid but failed"), unknown, or failed (releases budget).
+    const finalized = await ledger.finalizeEntry(admitted.id, {
+      upstream: settlement.body,
+      upstreamOk: settlement.ok,
+      ...lifecycleForSettlement(settlement),
+    });
 
     if (!settlement.ok) {
       sendJson(res, 502, {
         decision,
-        auditId: entry.id,
+        auditId: finalized.id,
         error: "UPSTREAM_ERROR",
         upstream: settlement.body,
       });
       return;
     }
-    sendJson(res, 200, { decision, auditId: entry.id, upstream: settlement.body });
+    sendJson(res, 200, { decision, auditId: finalized.id, upstream: settlement.body });
   }
 
   async function handlePay(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -483,10 +532,11 @@ export function createGuardServer(options: GuardServerOptions): Server {
           : rawChallenge;
 
     // 1. Idempotent replay: return the cached audit entry, never re-charge.
+    // A pending reservation is waited on until it finalizes (see replayWhenFinal).
     if (key !== undefined && flightKey !== null) {
       const existing = await ledger.findByIdempotencyKey(request.agentId, key);
       if (existing !== null) {
-        sendReplay(res, existing);
+        await replayWhenFinal(res, existing);
         return;
       }
       // Another identical request is mid-flight: wait for it, then replay.
@@ -495,7 +545,7 @@ export function createGuardServer(options: GuardServerOptions): Server {
         await pending;
         const settled = await ledger.findByIdempotencyKey(request.agentId, key);
         if (settled !== null) {
-          sendReplay(res, settled);
+          await replayWhenFinal(res, settled);
           return;
         }
         // The in-flight request never produced an entry (unexpected); fall
@@ -536,6 +586,24 @@ export function createGuardServer(options: GuardServerOptions): Server {
         throw new HttpError(400, "INVALID_QUERY", "outcome must be 'allowed' or 'blocked'.");
       }
       query.outcome = outcome satisfies DecisionOutcome;
+    }
+
+    // Operators use ?fulfillmentState=error_after_settlement to spot
+    // "paid but failed" discrepancies.
+    const fulfillmentState = url.searchParams.get("fulfillmentState");
+    if (fulfillmentState !== null && fulfillmentState !== "") {
+      if (
+        fulfillmentState !== "none" &&
+        fulfillmentState !== "delivered" &&
+        fulfillmentState !== "error_after_settlement"
+      ) {
+        throw new HttpError(
+          400,
+          "INVALID_QUERY",
+          "fulfillmentState must be 'none', 'delivered', or 'error_after_settlement'.",
+        );
+      }
+      query.fulfillmentState = fulfillmentState;
     }
 
     const limitRaw = url.searchParams.get("limit");

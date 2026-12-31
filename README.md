@@ -37,16 +37,49 @@ Window spend is summed from prior `allowed` audit entries for the same `agentId`
 
 ### 402 challenge negotiation
 
-`POST /pay` accepts an optional `X-Payment-Required` header carrying the challenge the agent received from the paid resource (e.g. `500 USD`). When present, the guard verifies it before policy evaluation or any settlement, failing closed:
+`POST /pay` accepts an optional `X-Payment-Required` header carrying the challenge the agent received from the paid resource:
+
+```
+X-Payment-Required: 500 USD; payTo=0xAbC123; chain=base; token=0xUSDC
+```
+
+Only the `<amount> <CURRENCY>` part is required. Optional pinning parameters: `payTo` (destination address), `chain` (alias `network`), `token` (alias `asset`). Unknown, duplicate, or malformed parameters are rejected as `CHALLENGE_MALFORMED`. When present, the guard verifies the challenge before policy evaluation or any settlement, failing closed:
 
 | Check | Error code | When |
 | --- | --- | --- |
-| Header matches `<positive integer minor units> <CURRENCY>` | `CHALLENGE_MALFORMED` | always |
+| Header matches `<positive integer minor units> <CURRENCY>[; key=value]…` | `CHALLENGE_MALFORMED` | always |
 | Challenge amount is greater than zero | `CHALLENGE_INVALID_AMOUNT` | always |
 | Challenge currency equals the payment currency | `CHALLENGE_CURRENCY_MISMATCH` | always |
 | Challenge amount equals the payment amount | `CHALLENGE_AMOUNT_MISMATCH` | only with `strictChallengeAmount: true` on `createGuardServer` |
+| Challenge pins a `payTo` that is in the configured allowlist | `CHALLENGE_PAY_TO_NOT_ALLOWED` | only when `allowedPayTo` (or `X402_ALLOWED_PAY_TO`) is configured — a challenge with no `payTo` also fails closed |
 
-A failed check is a blocked decision: HTTP `403`, audited as a blocked entry (so it never consumes spend-window budget and idempotent replays keep the `403`), and nothing is signed or settled. A valid challenge is passed to the payment adapter — `X402Adapter` forwards the raw `X-Payment-Required` value to settlement. `parsePaymentChallengeStrict` / `checkPaymentChallenge` in `src/adapter.ts` expose the validation; the older `parsePaymentChallenge` remains as a lenient, best-effort helper that never exposes invalid amounts.
+A failed check is a blocked decision: HTTP `403`, audited as a blocked entry (so it never consumes spend-window budget and idempotent replays keep the `403`), and nothing is signed or settled. A valid challenge is passed to the payment adapter — `X402Adapter` forwards the raw `X-Payment-Required` value to settlement.
+
+**Challenge pinning & drift detection:** on success `checkPaymentChallenge` returns a deterministic `challengeHash` (SHA-256 of canonical JSON `{amount, currency, payTo, chain, token}`; the raw header text is not hashed). The guard attaches it to the challenge it hands to the adapter. Immediately before signing, `X402Adapter` recomputes the hash and compares it with any `challengeHash` already on the challenge; a mismatch returns `ok: false` with `error: "CHALLENGE_DRIFT"` — the signer is never invoked and upstream is never contacted. The signer receives the verified challenge (including `challengeHash`) in its input.
+
+`parsePaymentChallengeStrict` / `checkPaymentChallenge` / `computeChallengeHash` in `src/adapter.ts` expose the validation; the older `parsePaymentChallenge` remains as a lenient, best-effort helper that never exposes invalid amounts.
+
+### Three-state payment lifecycle & atomic budget reservation
+
+Every audit entry records three lifecycle states (persisted as `auth_state` / `settlement_state` / `fulfillment_state` columns in `PgLedger`, added to pre-existing tables via `ALTER TABLE … ADD COLUMN IF NOT EXISTS` inside the locked `init()` transaction; legacy rows keep NULL and read back without the fields):
+
+| State | Values |
+| --- | --- |
+| `authState` | `pending` · `signed` · `rejected` |
+| `settlementState` | `none` · `pending` · `settled` · `failed` · `unknown` |
+| `fulfillmentState` | `none` · `delivered` · `error_after_settlement` |
+
+How the guard fills them:
+
+- **Blocked by policy or challenge** → `rejected` / `none` / `none`.
+- **2xx settlement** → `signed` / `settled` / `delivered`.
+- **Non-2xx WITH settlement evidence** (receipt id, `X-Payment-Receipt`, tx hash, `X-Payment-Tx` in the response) → `signed` / `settled` / `error_after_settlement` — a "paid but failed" discrepancy. Funds moved, so the amount still counts toward the spend window.
+- **No HTTP response** (network error / timeout, adapter `status: 0`) → `signed` / `unknown` / `none` — ambiguous; treated as spent (fail-closed).
+- **Explicit non-2xx with no settlement evidence** → `signed` / `failed` / `none` — the reservation is released.
+
+Operators can list discrepancies with `GET /audit?fulfillmentState=error_after_settlement`.
+
+**Atomic budget reservation:** budget admission (`AuditLog.admitBudget`) serializes check-and-reserve per principal — in `PgLedger` one transaction holds `pg_advisory_xact_lock(hashtext('budget:' || agentId))` around reading window spend and inserting the entry — so two concurrent requests cannot both pass the same rolling-window limit. An admitted payment is inserted as `settlementState: "pending"` (the reservation, which counts toward the window); after settlement `finalizeEntry` moves it to its final state. `pending`, `settled`, and `unknown` entries count toward the window; `failed` and `none` do not. While another request is mid-settlement, an idempotent duplicate waits (polling) for the reservation to finalize and then replays it, or answers `409 PAYMENT_IN_PROGRESS` if it doesn't finalize within ~5s. (`InMemoryLedger.admitBudget` is atomic by construction: the read-and-insert runs synchronously.)
 
 ### Idempotency & replay
 
@@ -90,6 +123,7 @@ npm run typecheck
 | `PAYMENT_ADAPTER` | `http` | `http` or `x402`. |
 | `AUDIT_BEARER_TOKEN` | unset | When set, `GET /audit` requires `Authorization: Bearer <token>` (constant-time comparison, 401 otherwise). `POST /pay`, `GET /health`, and unknown routes are unaffected; unset keeps local dev open. `demo-agent.ts` sends the same env var as its bearer credential. |
 | `PAY_BEARER_TOKEN` | unset | When set, `POST /pay` requires `Authorization: Bearer <token>` (constant-time comparison, 401 before the body is read or anything is audited/settled). Independent of `AUDIT_BEARER_TOKEN`; `GET /audit`, `GET /health`, and unknown routes are unaffected. `demo-agent.ts` sends the same env var on `/pay`. |
+| `X402_ALLOWED_PAY_TO` | unset | Comma-separated destination addresses. When set, an `X-Payment-Required` challenge must pin a `payTo` in this list, or the payment is blocked with `CHALLENGE_PAY_TO_NOT_ALLOWED` (equivalent to `allowedPayTo` on `createGuardServer`). |
 | `DATABASE_SSL` | unset | `true` enables TLS to PostgreSQL with certificate verification. |
 | `DATABASE_SSL_REJECT_UNAUTHORIZED` | `true` | Set to `false` to allow self-signed / unverified server certificates (useful with `DATABASE_SSL=true` on managed PG). |
 | `DATABASE_STATEMENT_TIMEOUT_MS` | server default | PostgreSQL `statement_timeout` in ms. |
@@ -109,7 +143,7 @@ All of the above can also be passed programmatically: `new PgLedger(url, { ssl, 
 | Method | Path | Notes |
 | --- | --- | --- |
 | `POST` | `/pay` | Body: `PaymentRequest` JSON; optional `X-Payment-Required` challenge header. Requires `Authorization: Bearer <token>` when `PAY_BEARER_TOKEN` is set (401 otherwise). Returns `200` / `403` / `502` with `{ decision, auditId, … }`. |
-| `GET` | `/audit` | Filters: `?agentId=`, `?merchantId=`, `?outcome=allowed\|blocked`, `?limit=`. Newest first. Requires `Authorization: Bearer <token>` when `AUDIT_BEARER_TOKEN` is set (401 otherwise). |
+| `GET` | `/audit` | Filters: `?agentId=`, `?merchantId=`, `?outcome=allowed\|blocked`, `?fulfillmentState=none\|delivered\|error_after_settlement`, `?limit=`. Newest first. Requires `Authorization: Bearer <token>` when `AUDIT_BEARER_TOKEN` is set (401 otherwise). |
 | `GET` | `/health` | `{ "ok": true }`. Always unauthenticated (for probes). |
 
 Mock upstream (`:4021`): `POST /charge` → `{ charged: true, receiptId, amount, merchant }`; `GET /data` → `402 Payment Required` with `X-Payment-Required: 500 USD`.
@@ -154,10 +188,10 @@ src/
 
 ## Limitations & roadmap to production
 
-- **Ledger persistence** — the default `InMemoryLedger` loses all audit data and idempotency keys on restart. Set `DATABASE_URL` to use `PgLedger` (PostgreSQL 16): `audit_entries` stores flat columns plus `jsonb` snapshots for `request`, `decision`, and `upstream`, and a partial unique index on `(agent_id, idempotency_key)` rejects duplicate charges with SQLSTATE 23505. Schema management is just `CREATE TABLE IF NOT EXISTS` inside `init()` — a real migration tool (e.g. `node-pg-migrate`) is still needed for schema evolution, and the server does not yet translate a unique-violation on concurrent inserts into an idempotent replay.
+- **Ledger persistence** — the default `InMemoryLedger` loses all audit data and idempotency keys on restart. Set `DATABASE_URL` to use `PgLedger` (PostgreSQL 16): `audit_entries` stores flat columns plus `jsonb` snapshots for `request`, `decision`, and `upstream`, and a partial unique index on `(agent_id, idempotency_key)` rejects duplicate charges with SQLSTATE 23505 (the guard turns a concurrent 23505 into an idempotent replay of the winner). Schema management is `CREATE TABLE IF NOT EXISTS` plus `ALTER TABLE … ADD COLUMN IF NOT EXISTS` inside the locked `init()` transaction — a real migration tool (e.g. `node-pg-migrate`) is still needed for schema evolution. A `pending` reservation whose process crashed mid-settlement is not automatically reaped (it keeps holding budget until reconciled).
 - **Payment rails** — two adapters ship today: `HttpChargeAdapter` (generic `POST /charge`) and `X402Adapter` (HTTP 402 negotiation/settlement headers with a pluggable signer; the bundled signer is a demo placeholder, so production needs a wallet-backed x402 signer and automatic 402 challenge negotiation). A Stripe / Agentic Commerce Protocol (ACP) adapter is next when needed — implement `PaymentAdapter` and pass it as `adapter` to `createGuardServer`.
-- **No authentication** — `/pay` and `/audit` are unauthenticated; production needs per-agent API keys or mTLS and per-agent rate limits.
+- **Coarse authentication** — optional shared bearer tokens (`PAY_BEARER_TOKEN`, `AUDIT_BEARER_TOKEN`) protect the endpoints; production needs per-agent API keys or mTLS and per-agent rate limits.
 - **Static rules** — rules are hard-coded in `src/index.ts`; load them from a config file or database with versioning.
 - **Window approximation** — a rolling `month` is treated as 30 days.
-- **Upstream failures** — recorded as `allowed` with `upstreamOk: false` and returned as `502`; there is no automatic retry or reconciliation of uncertain charges.
+- **Upstream failures** — recorded as `allowed` with `upstreamOk: false` and returned as `502`, with lifecycle states distinguishing `failed` (budget released), `unknown` (budget held, fail-closed), and `settled` + `error_after_settlement` (paid but failed, budget consumed). There is no automatic retry or reconciliation job for `unknown` charges yet — `GET /audit?fulfillmentState=error_after_settlement` and the settlement columns are the operator surface.
 - **Observability** — no structured logs, metrics, or tracing yet.

@@ -18,6 +18,7 @@
  *   DATABASE_SSL_REJECT_UNAUTHORIZED  "false" disables cert verification (self-signed PG)
  *   DATABASE_STATEMENT_TIMEOUT_MS     PostgreSQL statement_timeout
  *   DATABASE_CONNECTION_TIMEOUT_MS    pool connectionTimeoutMillis
+ *   X402_ALLOWED_PAY_TO               comma-separated payTo allowlist for 402 challenges
  */
 import type { Server } from "node:http";
 import { HttpChargeAdapter, X402Adapter, type PaymentAdapter } from "./adapter.js";
@@ -185,6 +186,14 @@ async function main(): Promise<void> {
   console.log(
     `[agentpay-guard] /pay auth: ${payAuthEnabled ? "bearer token required" : "disabled (set PAY_BEARER_TOKEN to enable)"}`,
   );
+  // X402_ALLOWED_PAY_TO=0xabc,0xdef pins x402 destination addresses.
+  const allowedPayTo = (process.env["X402_ALLOWED_PAY_TO"] ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  if (allowedPayTo.length > 0) {
+    console.log(`[agentpay-guard] x402 allowedPayTo: ${allowedPayTo.length} address(es) pinned`);
+  }
   const upstream = createMockUpstream();
   const guard = createGuardServer({
     rules,
@@ -193,6 +202,7 @@ async function main(): Promise<void> {
     adapter,
     ...(auditAuthEnabled ? { authToken } : {}),
     ...(payAuthEnabled ? { payAuthToken } : {}),
+    ...(allowedPayTo.length > 0 ? { allowedPayTo } : {}),
   });
 
   await listen(upstream, UPSTREAM_PORT, "mock-upstream");

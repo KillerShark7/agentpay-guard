@@ -1,11 +1,22 @@
 import { randomUUID } from "node:crypto";
-import type { AuditEntry, DecisionOutcome, PaymentRequest } from "./types.js";
+import type {
+  AuditEntry,
+  AuthState,
+  DecisionOutcome,
+  FulfillmentState,
+  Money,
+  PaymentRequest,
+  SettlementState,
+  SpendWindow,
+} from "./types.js";
 
 /** Filters accepted by `AuditLog.list`. All provided fields are ANDed. */
 export interface AuditQuery {
   agentId?: string;
   merchantId?: string;
   outcome?: DecisionOutcome;
+  /** Match entries in this fulfillment state (e.g. `"error_after_settlement"`). */
+  fulfillmentState?: FulfillmentState;
   /**
    * Inclusive lower bound on `createdAt`. Any valid ISO 8601 timestamp;
    * compared as an instant (UTC epoch), not as a string, so timezone
@@ -21,7 +32,7 @@ export interface AuditQuery {
 export const UNIQUE_VIOLATION_CODE = "23505";
 
 /**
- * Raised when an `AuditLog.append` conflicts with an existing row on a
+ * Raised when an `AuditLog` write conflicts with an existing row on a
  * unique key — in practice a duplicate `(agent_id, idempotency_key)`. The
  * PostgreSQL SQLSTATE is exposed directly as `code` ("23505") and the
  * original driver error is kept as `cause`.
@@ -49,15 +60,136 @@ export function isUniqueViolationError(err: unknown): boolean {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// Rolling-window spend (shared by every AuditLog.admitBudget implementation)
+// ---------------------------------------------------------------------------
+
+/** Rolling window lengths used for spending limits. */
+export const WINDOW_MS: Record<SpendWindow, number> = {
+  hour: 60 * 60 * 1000,
+  day: 24 * 60 * 60 * 1000,
+  week: 7 * 24 * 60 * 60 * 1000,
+  month: 30 * 24 * 60 * 60 * 1000, // rolling 30 days
+};
+export const SPEND_WINDOWS = Object.keys(WINDOW_MS) as SpendWindow[];
+/** Lookback of the largest window; bounds the ledger query behind budget checks. */
+export const LARGEST_WINDOW_MS = WINDOW_MS.month;
+
+/** The three lifecycle states recorded on an audit entry. */
+export interface AuditLifecycle {
+  authState: AuthState;
+  settlementState: SettlementState;
+  fulfillmentState: FulfillmentState;
+}
+
+/**
+ * True when an entry holds or consumes rolling-window budget:
+ * - only `"allowed"` entries count (blocked entries never reserve budget);
+ * - entries with lifecycle states count while settlement is `"pending"`
+ *   (an in-flight reservation), `"settled"`, or `"unknown"` (ambiguous
+ *   network failure — treated as spent, fail-closed);
+ * - a definitively `"failed"` settlement (or `"none"`) releases its
+ *   reservation and no longer counts;
+ * - legacy entries without lifecycle states fall back to `upstreamOk !== false`.
+ */
+export function countsTowardWindow(entry: AuditEntry): boolean {
+  if (entry.outcome !== "allowed") return false;
+  if (entry.settlementState !== undefined) {
+    return (
+      entry.settlementState === "pending" ||
+      entry.settlementState === "settled" ||
+      entry.settlementState === "unknown"
+    );
+  }
+  return entry.upstreamOk !== false;
+}
+
+/**
+ * Sums budget-consuming entries for `agentId` in `currency` within each
+ * rolling window ending at `nowIso`.
+ *
+ * - Only entries that `countsTowardWindow` (settled, pending reservations,
+ *   ambiguous `unknown` outcomes; or legacy `upstreamOk !== false`) count.
+ * - Every bound check compares UTC epoch milliseconds parsed from ISO 8601
+ *   timestamps — never raw strings — so offsets and TIMESTAMPTZ round-trips
+ *   cannot introduce timezone drift.
+ * - Entries dated in the future are NOT excluded: a concurrent request's
+ *   `now` can precede another request's reservation timestamp by a few
+ *   milliseconds, and dropping it would let both pass the same limit. Counting
+ *   them is the fail-closed choice for a budget.
+ * - Windows with no matching entries are omitted (policy treats them as 0).
+ */
+export function summarizeWindowSpend(
+  entries: readonly AuditEntry[],
+  agentId: string,
+  currency: string,
+  nowIso: string,
+): Partial<Record<SpendWindow, Money>> {
+  const nowMs = Date.parse(nowIso);
+  const usable: Array<{ ts: number; amount: number }> = [];
+  for (const entry of entries) {
+    if (entry.agentId !== agentId) continue;
+    if (!countsTowardWindow(entry)) continue;
+    if (entry.amount.currency !== currency) continue;
+    const ts = Date.parse(entry.createdAt);
+    if (Number.isNaN(ts)) continue;
+    usable.push({ ts, amount: entry.amount.amount });
+  }
+
+  const totals: Partial<Record<SpendWindow, Money>> = {};
+  for (const window of SPEND_WINDOWS) {
+    const cutoff = nowMs - WINDOW_MS[window];
+    let sum = 0;
+    let count = 0;
+    for (const entry of usable) {
+      if (entry.ts < cutoff) continue;
+      sum += entry.amount;
+      count += 1;
+    }
+    if (count > 0) totals[window] = { amount: sum, currency };
+  }
+  return totals;
+}
+
+// ---------------------------------------------------------------------------
+// Budget admission / finalization
+// ---------------------------------------------------------------------------
+
+/** Input to `AuditLog.admitBudget`. */
+export interface BudgetAdmission {
+  /** Principal whose rolling-window budget is checked and reserved. */
+  agentId: string;
+  /** Currency of the payment being admitted (windows are summed per currency). */
+  currency: string;
+  /** Evaluation time (ISO 8601); rolling-window cutoffs are computed from it. */
+  now: string;
+  /**
+   * Pure callback run while the per-agent budget lock is held, with the
+   * freshly computed window spend. Returns the entry to persist: a blocked
+   * entry, or an allowed entry with `settlementState: "pending"` (the
+   * reservation). Must not perform I/O.
+   */
+  plan: (spentInWindow: Partial<Record<SpendWindow, Money>>) => AuditEntry;
+}
+
+/** Final settlement/fulfillment outcome applied to a pending reservation. */
+export interface EntryFinalization extends AuditLifecycle {
+  /** Raw upstream response body (or error payload). */
+  upstream: unknown;
+  /** True only when upstream returned 2xx. */
+  upstreamOk: boolean;
+}
+
 /**
  * Storage contract for the audit log. `InMemoryLedger` and `PgLedger` both
  * implement it; methods are async to match a real database.
  */
 export interface AuditLog {
   /**
-   * Appends an entry. Entries are immutable once written. Implementations
-   * enforcing a unique `(agent_id, idempotency_key)` must reject a duplicate
-   * with an error carrying code "23505" (see `UniqueViolationError`).
+   * Appends an entry. Blocked entries are immutable once written.
+   * Implementations enforcing a unique `(agent_id, idempotency_key)` must
+   * reject a duplicate with an error carrying code "23505" (see
+   * `UniqueViolationError`).
    */
   append(entry: AuditEntry): Promise<void>;
   /** Returns matching entries, newest first. */
@@ -67,8 +199,43 @@ export interface AuditLog {
   /**
    * Returns the most recent entry recorded for `agentId` whose request
    * carried the given caller-supplied idempotency key, or null if none.
+   * An allowed entry in `settlementState: "pending"` is an in-flight
+   * reservation; callers should wait for `finalizeEntry` before replaying it.
    */
   findByIdempotencyKey(agentId: string, key: string): Promise<AuditEntry | null>;
+  /**
+   * Atomically evaluates and reserves budget for one payment.
+   *
+   * Implementations MUST serialize concurrent calls for the same `agentId`
+   * (PgLedger: one transaction + per-principal advisory lock; InMemoryLedger:
+   * no await between reading spend and inserting the reservation) so two
+   * in-flight requests cannot both pass the same rolling-window limit before
+   * either writes its reservation. Inside that critical section the ledger
+   * computes window spend from committed entries (including `pending`
+   * reservations), calls `plan`, and inserts the entry it returns. A unique
+   * `(agent_id, idempotency_key)` conflict rejects with code "23505"
+   * (`UniqueViolationError`) and nothing is written.
+   */
+  admitBudget(input: BudgetAdmission): Promise<AuditEntry>;
+  /**
+   * Finalizes a `pending` reservation with its settlement result (upstream
+   * body, upstreamOk, and the three lifecycle states) and returns the updated
+   * entry. Throws if the entry does not exist.
+   */
+  finalizeEntry(id: string, update: EntryFinalization): Promise<AuditEntry>;
+}
+
+function defaultLifecycle(outcome: DecisionOutcome, upstreamOk: boolean | undefined): AuditLifecycle {
+  if (outcome === "blocked") {
+    return { authState: "rejected", settlementState: "none", fulfillmentState: "none" };
+  }
+  if (upstreamOk === true) {
+    return { authState: "signed", settlementState: "settled", fulfillmentState: "delivered" };
+  }
+  if (upstreamOk === false) {
+    return { authState: "signed", settlementState: "failed", fulfillmentState: "none" };
+  }
+  return { authState: "signed", settlementState: "none", fulfillmentState: "none" };
 }
 
 /**
@@ -76,12 +243,18 @@ export interface AuditLog {
  * payments) the raw upstream charge response and whether it succeeded.
  * `upstream` / `upstreamOk` are omitted when undefined so blocked entries
  * stay clean.
+ *
+ * Lifecycle states: `lifecycle` wins when given. Otherwise they are derived:
+ * blocked → rejected/none/none; allowed + upstreamOk true →
+ * signed/settled/delivered; allowed + upstreamOk false → signed/failed/none;
+ * allowed without a settlement result → signed/none/none.
  */
 export function createAuditEntry(
   request: PaymentRequest,
   decision: AuditEntry["decision"],
   upstream?: unknown,
   upstreamOk?: boolean,
+  lifecycle?: AuditLifecycle,
 ): AuditEntry {
   const entry: AuditEntry = {
     id: randomUUID(),
@@ -98,6 +271,10 @@ export function createAuditEntry(
   };
   if (upstream !== undefined) entry.upstream = upstream;
   if (upstreamOk !== undefined) entry.upstreamOk = upstreamOk;
+  const lc = lifecycle ?? defaultLifecycle(decision.outcome, upstreamOk);
+  entry.authState = lc.authState;
+  entry.settlementState = lc.settlementState;
+  entry.fulfillmentState = lc.fulfillmentState;
   return entry;
 }
 
@@ -107,6 +284,29 @@ export class InMemoryLedger implements AuditLog {
 
   async append(entry: AuditEntry): Promise<void> {
     this.entries.push(entry);
+  }
+
+  /**
+   * Atomic by construction: the whole check-and-insert runs synchronously
+   * (no await between reading spend and pushing the reservation), so
+   * concurrent requests cannot interleave on Node's single thread.
+   */
+  admitBudget(input: BudgetAdmission): Promise<AuditEntry> {
+    const spentInWindow = summarizeWindowSpend(this.entries, input.agentId, input.currency, input.now);
+    const entry = input.plan(spentInWindow);
+    this.entries.push(entry);
+    return Promise.resolve(entry);
+  }
+
+  async finalizeEntry(id: string, update: EntryFinalization): Promise<AuditEntry> {
+    const entry = this.entries.find((e) => e.id === id);
+    if (entry === undefined) throw new Error(`Audit entry ${id} not found for finalization.`);
+    entry.upstream = update.upstream;
+    entry.upstreamOk = update.upstreamOk;
+    entry.authState = update.authState;
+    entry.settlementState = update.settlementState;
+    entry.fulfillmentState = update.fulfillmentState;
+    return entry;
   }
 
   async list(query: AuditQuery = {}): Promise<AuditEntry[]> {
@@ -120,6 +320,9 @@ export class InMemoryLedger implements AuditLog {
       if (query.agentId !== undefined && e.agentId !== query.agentId) return false;
       if (query.merchantId !== undefined && e.merchantId !== query.merchantId) return false;
       if (query.outcome !== undefined && e.outcome !== query.outcome) return false;
+      if (query.fulfillmentState !== undefined && e.fulfillmentState !== query.fulfillmentState) {
+        return false;
+      }
       if (hasRange) {
         const ts = Date.parse(e.createdAt);
         if (Number.isNaN(ts)) return false;
