@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
 import type { Money, PaymentRequest } from "./types.js";
+import {
+  computeChallengeHashV2,
+  encodeX402Header,
+  parsePaymentResponseV2,
+  type PaymentRequirementV2,
+  type SettlementResponseV2,
+} from "./x402-v2.js";
 
 /**
  * Payment adapters turn an allowed PaymentRequest into an upstream charge.
@@ -29,10 +36,21 @@ export interface PaymentChallenge {
   token?: string;
   /**
    * SHA-256 of the canonicalized challenge fields (amount, currency, payTo,
-   * chain, token). Set by `checkPaymentChallenge` (quote-time verification)
+   * chain, token), or — when `v2` is present — `computeChallengeHashV2` over
+   * the x402 v2 requirement. Set by the server at quote-time verification
    * and re-verified by `X402Adapter` immediately before signing.
    */
   challengeHash?: string;
+  /**
+   * Present when the challenge came from an x402 v2 `PAYMENT-REQUIRED`
+   * (Base64 JSON) header: the selected `accepts` requirement plus the
+   * resource URL it applies to. When set, `X402Adapter` hashes with
+   * `computeChallengeHashV2` and attaches a `PAYMENT-SIGNATURE` header.
+   */
+  v2?: {
+    requirement: PaymentRequirementV2;
+    resourceUrl: string;
+  };
 }
 
 /** A successfully parsed challenge: the amount is always present and positive. */
@@ -272,6 +290,13 @@ export interface AdapterChargeResult {
   /** Settlement transaction hash, from the X-Payment-Tx header or the body. */
   paymentTxHash?: string;
   /**
+   * Parsed x402 v2 `PAYMENT-RESPONSE` header (SettlementResponse), when the
+   * upstream sent one (header lookup is case-insensitive). When present,
+   * `transaction` is also used as `paymentTxHash` if no other evidence was
+   * found. Malformed PAYMENT-RESPONSE headers are ignored.
+   */
+  settlementResponse?: SettlementResponseV2;
+  /**
    * True ONLY when the adapter can prove the payment was not executed
    * (e.g. it refused to sign before contacting upstream). Ambiguous failures
    * — receipt-less 5xx/422 responses, network errors, timeouts — must leave
@@ -340,6 +365,24 @@ async function postRequest(
     if (receipt !== undefined) result.paymentReceipt = receipt;
     const txHash = extractTxHash(response, body);
     if (txHash !== undefined) result.paymentTxHash = txHash;
+
+    // x402 v2 SettlementResponse header (Headers.get is case-insensitive).
+    const rawPaymentResponse = response.headers.get("payment-response");
+    if (rawPaymentResponse !== null && rawPaymentResponse !== "") {
+      try {
+        const settlementResponse = parsePaymentResponseV2(rawPaymentResponse);
+        result.settlementResponse = settlementResponse;
+        if (
+          settlementResponse.transaction !== undefined &&
+          settlementResponse.transaction !== "" &&
+          result.paymentTxHash === undefined
+        ) {
+          result.paymentTxHash = settlementResponse.transaction;
+        }
+      } catch {
+        // Malformed PAYMENT-RESPONSE: ignore and fall back to status/evidence rules.
+      }
+    }
     return result;
   } catch (err) {
     return {
@@ -478,7 +521,10 @@ export class X402Adapter implements PaymentAdapter {
     // refuse to sign anything and never contact upstream.
     let challenge = input.paymentChallenge;
     if (challenge !== undefined) {
-      const computed = computeChallengeHash(challenge);
+      const computed =
+        challenge.v2 !== undefined
+          ? computeChallengeHashV2(challenge.v2.requirement, challenge.v2.resourceUrl)
+          : computeChallengeHash(challenge);
       if (challenge.challengeHash !== undefined && challenge.challengeHash !== computed) {
         return {
           ok: false,
@@ -507,6 +553,26 @@ export class X402Adapter implements PaymentAdapter {
     }
     if (challenge !== undefined) {
       headers["X-Payment-Required"] = challenge.header;
+      if (challenge.v2 !== undefined) {
+        // x402 v2 flow: echo the PAYMENT-REQUIRED header and attach the
+        // Base64 JSON PAYMENT-SIGNATURE payload binding the signed
+        // authorization to the selected requirement and its pinned hash.
+        headers["PAYMENT-REQUIRED"] = challenge.header;
+        headers["PAYMENT-SIGNATURE"] = encodeX402Header({
+          x402Version: 2,
+          scheme: challenge.v2.requirement.scheme,
+          network: challenge.v2.requirement.network,
+          accepted: challenge.v2.requirement,
+          payload: {
+            payment: authorization.payment,
+            ...(authorization.signature !== undefined
+              ? { signature: authorization.signature }
+              : {}),
+            challengeHash: challenge.challengeHash ?? null,
+            requestId: input.request.id,
+          },
+        });
+      }
     }
     if (input.idempotencyKey !== undefined) {
       headers["Idempotency-Key"] = input.idempotencyKey;

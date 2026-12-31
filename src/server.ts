@@ -22,6 +22,12 @@ import {
   type AuditQuery,
 } from "./ledger.js";
 import { redactSecrets } from "./redact.js";
+import {
+  computeChallengeHashV2,
+  getX402Header,
+  parsePaymentRequiredV2,
+  type PaymentRequiredV2,
+} from "./x402-v2.js";
 import type {
   AuditEntry,
   DecisionOutcome,
@@ -140,8 +146,36 @@ const UNKNOWN_SETTLEMENT_FIELDS = {
  * - EVERYTHING ELSE — receipt-less 422, 408, 500/502/503/504, network
  *   errors and socket timeouts (status 0) — is ambiguous → `unknown`
  *   (never release budget on uncertainty: the payment may have executed).
+ *
+ * When the upstream sent an x402 v2 `PAYMENT-RESPONSE` (SettlementResponse),
+ * it takes precedence over status-based inference:
+ * - `errorReason: "settlement_pending"` → settlement `pending` (budget held);
+ * - `success: false` WITH a `transaction` hash → `unknown` (budget held);
+ * - `success: true` on a 2xx → settled + delivered;
+ * - `success: true` on a non-2xx (e.g. 500/422) → settled +
+ *   `error_after_settlement` (funds moved; budget stays consumed);
+ * - `success: false` without a transaction falls through to the status rules.
  */
 function lifecycleForSettlement(settlement: AdapterChargeResult): AuditLifecycle {
+  const sr = settlement.settlementResponse;
+  if (sr !== undefined) {
+    if (sr.errorReason === "settlement_pending") {
+      return { authState: "signed", settlementState: "pending", fulfillmentState: "none" };
+    }
+    if (sr.success === true) {
+      if (settlement.ok) {
+        return { authState: "signed", settlementState: "settled", fulfillmentState: "delivered" };
+      }
+      return {
+        authState: "signed",
+        settlementState: "settled",
+        fulfillmentState: "error_after_settlement",
+      };
+    }
+    if (sr.success === false && sr.transaction !== undefined && sr.transaction !== "") {
+      return { authState: "signed", settlementState: "unknown", fulfillmentState: "none" };
+    }
+  }
   if (settlement.ok) {
     if (settlement.status === 202) {
       return { authState: "signed", settlementState: "pending", fulfillmentState: "none" };
@@ -329,9 +363,14 @@ export function createGuardServer(options: GuardServerOptions): Server {
    * `replayed`.
    */
   function sendReplay(res: ServerResponse, entry: AuditEntry): void {
-    if (entry.decision.outcome === "allowed" && entry.upstreamOk === false) {
+    if (
+      entry.decision.outcome === "allowed" &&
+      (entry.upstreamOk === false || entry.settlementState === "unknown")
+    ) {
       // Unknown-outcome replays carry explicit machine-readable safety fields
       // so callers know the budget is still reserved and must not resubmit.
+      // (An `unknown` settlement is replayed as 502 even when the original
+      // upstream HTTP status was 2xx.)
       const unknownFields =
         entry.settlementState === "unknown" ? UNKNOWN_SETTLEMENT_FIELDS : {};
       sendJson(
@@ -486,16 +525,31 @@ export function createGuardServer(options: GuardServerOptions): Server {
     request: PaymentRequest,
     res: ServerResponse,
     challengeHeader?: string,
+    paymentRequiredV2Header?: string,
   ): Promise<void> {
     const now = new Date().toISOString();
     const intentFingerprint = computeIntentFingerprint(request);
 
+    const blockChallenge = async (code: string, reason: string): Promise<void> => {
+      const challengeDecision: PolicyDecision = {
+        outcome: "blocked",
+        ruleId: null,
+        code,
+        reason,
+        requestId: request.id,
+        evaluatedAt: now,
+      };
+      await recordBlockedAndRespond(request, challengeDecision, res);
+    };
+
     // 0. Challenge verification (quote check): when the caller forwarded the
-    // upstream's X-Payment-Required header from a 402, verify it against the
-    // amount the agent is asking to pay, pin `payTo` when an allowlist is
-    // configured, and capture the deterministic challengeHash. Anything
-    // ambiguous fails closed BEFORE policy evaluation, budget reservation,
-    // or signing. X402Adapter re-verifies the hash immediately before signing.
+    // upstream's challenge from a 402 — the legacy X-Payment-Required header
+    // or the official x402 v2 PAYMENT-REQUIRED Base64 JSON header — verify it
+    // against the amount the agent is asking to pay, pin `payTo` when an
+    // allowlist is configured, and capture the deterministic challengeHash.
+    // Anything ambiguous fails closed BEFORE policy evaluation, budget
+    // reservation, or signing. X402Adapter re-verifies the hash immediately
+    // before signing.
     //
     // Fail closed when a challenge header is REQUIRED but missing:
     //  - allowedPayTo is configured (omitting the header would otherwise
@@ -504,36 +558,73 @@ export function createGuardServer(options: GuardServerOptions): Server {
     const challengeRequired =
       allowedPayTo !== undefined || (adapter.name === "x402" && strictChallengeAmount);
     let paymentChallenge: PaymentChallenge | undefined;
-    if (challengeHeader === undefined && challengeRequired) {
-      const challengeDecision: PolicyDecision = {
-        outcome: "blocked",
-        ruleId: null,
-        code: "CHALLENGE_REQUIRED",
-        reason:
-          allowedPayTo !== undefined
-            ? "X-Payment-Required challenge header is required when allowedPayTo is configured."
-            : "X-Payment-Required challenge header is required for x402 settlement in strict mode.",
-        requestId: request.id,
-        evaluatedAt: now,
+
+    if (paymentRequiredV2Header !== undefined) {
+      // x402 v2 flow takes precedence when PAYMENT-REQUIRED is present.
+      let parsed: PaymentRequiredV2;
+      try {
+        parsed = parsePaymentRequiredV2(paymentRequiredV2Header);
+      } catch (err) {
+        await blockChallenge(
+          "CHALLENGE_MALFORMED",
+          `Invalid PAYMENT-REQUIRED header: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return;
+      }
+      // The amount being signed must exactly match one of the accepted
+      // requirements (atomic units).
+      const amountMatches = parsed.accepts.filter(
+        (entry) => entry.amount === String(request.amount.amount),
+      );
+      if (amountMatches.length === 0) {
+        await blockChallenge(
+          "CHALLENGE_AMOUNT_MISMATCH",
+          `Payment amount ${request.amount.amount} does not match any accepted requirement (${parsed.accepts
+            .map((entry) => entry.amount)
+            .join(", ")}).`,
+        );
+        return;
+      }
+      // Fail-closed destination pinning: when allowedPayTo is configured,
+      // only accepted entries paying an allowlisted address may be selected.
+      const candidates =
+        allowedPayTo !== undefined
+          ? amountMatches.filter((entry) => allowedPayTo.includes(entry.payTo))
+          : amountMatches;
+      if (candidates.length === 0) {
+        await blockChallenge(
+          "CHALLENGE_PAY_TO_NOT_ALLOWED",
+          `PAYMENT-REQUIRED payTo address(es) ${amountMatches
+            .map((entry) => entry.payTo)
+            .join(", ")} are not in the allowedPayTo list.`,
+        );
+        return;
+      }
+      const selected = candidates[0]!;
+      paymentChallenge = {
+        header: paymentRequiredV2Header,
+        amount: { amount: request.amount.amount, currency: request.amount.currency },
+        payTo: selected.payTo,
+        chain: selected.network,
+        token: selected.asset,
+        challengeHash: computeChallengeHashV2(selected, parsed.resource.url),
+        v2: { requirement: selected, resourceUrl: parsed.resource.url },
       };
-      await recordBlockedAndRespond(request, challengeDecision, res);
+    } else if (challengeHeader === undefined && challengeRequired) {
+      await blockChallenge(
+        "CHALLENGE_REQUIRED",
+        allowedPayTo !== undefined
+          ? "X-Payment-Required (or PAYMENT-REQUIRED) challenge header is required when allowedPayTo is configured."
+          : "X-Payment-Required (or PAYMENT-REQUIRED) challenge header is required for x402 settlement in strict mode.",
+      );
       return;
-    }
-    if (challengeHeader !== undefined) {
+    } else if (challengeHeader !== undefined) {
       const checked = checkPaymentChallenge(challengeHeader, request.amount, {
         strictAmount: strictChallengeAmount,
         allowedPayTo,
       });
       if (!checked.ok) {
-        const challengeDecision: PolicyDecision = {
-          outcome: "blocked",
-          ruleId: null,
-          code: checked.code,
-          reason: checked.message,
-          requestId: request.id,
-          evaluatedAt: now,
-        };
-        await recordBlockedAndRespond(request, challengeDecision, res);
+        await blockChallenge(checked.code, checked.message);
         return;
       }
       paymentChallenge = { ...checked.challenge, challengeHash: checked.challengeHash };
@@ -608,7 +699,11 @@ export function createGuardServer(options: GuardServerOptions): Server {
       ...lifecycleForSettlement(settlement),
     });
 
-    if (!settlement.ok) {
+    if (!settlement.ok || finalized.settlementState === "unknown") {
+      // Any failed OR unknown settlement is answered 502; unknown outcomes
+      // carry the machine-readable SETTLEMENT_UNKNOWN fields (an `unknown`
+      // settlement is answered 502 even when the upstream HTTP status was 2xx,
+      // e.g. PAYMENT-RESPONSE `success: false` with a transaction hash).
       const unknownFields =
         finalized.settlementState === "unknown" ? UNKNOWN_SETTLEMENT_FIELDS : {};
       sendJson(res, 502, {
@@ -628,16 +723,12 @@ export function createGuardServer(options: GuardServerOptions): Server {
     const key = request.idempotencyKey;
     const flightKey = key !== undefined ? `${request.agentId}\u0000${key}` : null;
 
-    // Optional 402 challenge forwarded by the agent (the exact header value
-    // it received from the paid resource). Repeated headers are joined, so
-    // the strict parser rejects them as malformed (fail closed).
-    const rawChallenge = req.headers["x-payment-required"];
-    const challengeHeader =
-      rawChallenge === undefined
-        ? undefined
-        : Array.isArray(rawChallenge)
-          ? rawChallenge.join(", ")
-          : rawChallenge;
+    // Optional 402 challenge headers forwarded by the agent: the legacy
+    // X-Payment-Required header and/or the official x402 v2 PAYMENT-REQUIRED
+    // Base64 JSON header. Lookup is case-insensitive; repeated headers are
+    // joined so strict parsing rejects them as malformed (fail closed).
+    const challengeHeader = getX402Header(req.headers, "X-Payment-Required");
+    const paymentRequiredV2Header = getX402Header(req.headers, "PAYMENT-REQUIRED");
 
     // 1. Idempotent replay: return the cached audit entry, never re-charge.
     // The key is bound to the payment intent fingerprint: replaying with a
@@ -673,7 +764,7 @@ export function createGuardServer(options: GuardServerOptions): Server {
     }
 
     try {
-      await processPayment(request, res, challengeHeader);
+      await processPayment(request, res, challengeHeader, paymentRequiredV2Header);
     } finally {
       if (flightKey !== null) {
         inFlight.delete(flightKey);

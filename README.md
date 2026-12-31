@@ -58,6 +58,22 @@ A failed check is a blocked decision: HTTP `403`, audited as a blocked entry (so
 
 **Challenge pinning & drift detection:** on success `checkPaymentChallenge` returns a deterministic `challengeHash` (SHA-256 of canonical JSON `{amount, currency, payTo, chain, token}`; the raw header text is not hashed). The guard attaches it to the challenge it hands to the adapter. Immediately before signing, `X402Adapter` recomputes the hash and compares it with any `challengeHash` already on the challenge; a mismatch returns `ok: false` with `error: "CHALLENGE_DRIFT"` — the signer is never invoked and upstream is never contacted. The signer receives the verified challenge (including `challengeHash`) in its input.
 
+#### Official x402 v2 Base64 headers
+
+Alongside the legacy demo header above, `POST /pay` accepts the official **x402 v2** Base64 JSON headers (all matched **case-insensitively**, zero new dependencies — `Buffer` + `crypto` only; codec in [src/x402-v2.ts](src/x402-v2.ts)):
+
+| Header | Direction | Payload |
+| --- | --- | --- |
+| `PAYMENT-REQUIRED` | agent → guard (on `/pay`) and guard → upstream | `PaymentRequired` — `{ x402Version: 2, resource: { url, … }, accepts: [ … ] }` |
+| `PAYMENT-SIGNATURE` | guard → upstream (v2 settlement call) | Base64 JSON of the signed authorization bound to the selected requirement and `challengeHash` |
+| `PAYMENT-RESPONSE` | upstream → guard | `SettlementResponse` — `{ success, transaction?, network?, payer?, errorReason? }` |
+
+- The codec accepts padded standard Base64 and Base64URL (padding optional), rejects values over **131,072 chars**, and rejects malformed encodings / invalid UTF-8 / non-JSON cleanly.
+- `PAYMENT-REQUIRED` is strictly validated: `x402Version === 2`, absolute http(s) `resource.url`, non-empty `accepts`, and per entry a non-empty `scheme`, **CAIP-2** `network` (e.g. `eip155:8453`), positive-integer-string `amount` (atomic units), non-empty `asset`/`payTo` (20-byte `0x` hex for `eip155:` networks), and a positive integer `maxTimeoutSeconds`. Invalid payloads are blocked with `CHALLENGE_MALFORMED`.
+- The request amount must equal an `accepts[].amount` (`CHALLENGE_AMOUNT_MISMATCH` otherwise); when `allowedPayTo` is configured the selected entry must pay an allowlisted address (`CHALLENGE_PAY_TO_NOT_ALLOWED`).
+- The `challengeHash` for v2 is `SHA-256({ x402Version: 2, scheme, network, amount, asset, payTo, resourceUrl })` with EVM `0x` addresses lowercased (`computeChallengeHashV2`); `X402Adapter` re-verifies it before signing and attaches `PAYMENT-SIGNATURE` (its `transaction` becomes `paymentTxHash`).
+- `PAYMENT-RESPONSE` mapping: `success: true` on 2xx → `signed / settled / delivered`; `success: true` on a non-2xx (e.g. 500/422) → `signed / settled / error_after_settlement` (budget stays consumed); `errorReason: "settlement_pending"` → settlement `pending`; `success: false` **with** a `transaction` hash → settlement `unknown`. `pending` and `unknown` both keep the budget reserved (fail-closed).
+
 `parsePaymentChallengeStrict` / `checkPaymentChallenge` / `computeChallengeHash` in `src/adapter.ts` expose the validation; the older `parsePaymentChallenge` remains as a lenient, best-effort helper that never exposes invalid amounts.
 
 ### Three-state payment lifecycle & atomic budget reservation
@@ -149,7 +165,7 @@ npm run typecheck
 **Payment adapters:** settlement goes through a `PaymentAdapter` (`src/adapter.ts`); startup logs the active one as `[agentpay-guard] payment adapter: <name>`. Adapters never alter policy decisions — a non-2xx response or network error is simply `ok: false`, so the entry keeps `upstreamOk: false` and replays stay `502`. Whether the budget is released depends on what the adapter can prove: only definitive non-execution (`nonSettlementProof`, or an explicit client-error rejection such as 402) releases it; ambiguous failures keep the budget reserved as `unknown`.
 
 - `PAYMENT_ADAPTER=http` (default) — `HttpChargeAdapter`: generic `POST {upstreamUrl}/charge` JSON call.
-- `PAYMENT_ADAPTER=x402` — `X402Adapter`: an **x402-inspired demo adapter** (header/JSON based) — signs a payment authorization and POSTs it to the settlement path (`/charge`) with `X-Payment-Required` (when a 402 challenge is supplied) and `Idempotency-Key` (when present). Header names default to `X-Payment` / `X-Payment-Signature` and are configurable (`paymentHeaderName`, `signatureHeaderName`), as is the `signer` callback. Without a custom signer it uses an offline, deterministic **demo signer** — not real cryptography. It has **not** been tested against an official x402 v2 Base64 transport or facilitator.
+- `PAYMENT_ADAPTER=x402` — `X402Adapter`: supports the **official x402 v2 Base64 transport headers** (`PAYMENT-REQUIRED`, `PAYMENT-SIGNATURE`, `PAYMENT-RESPONSE` — see above) alongside the legacy demo `X-Payment-Required` header flow — signs a payment authorization and POSTs it to the settlement path (`/charge`) with the challenge context and `Idempotency-Key` (when present). Header names default to `X-Payment` / `X-Payment-Signature` and are configurable (`paymentHeaderName`, `signatureHeaderName`), as is the `signer` callback. Without a custom signer it uses an offline, deterministic **demo signer** — not real cryptography (no viem/ethers); it has not yet been interoperability-tested against a live facilitator.
 
 ### Configuration & hardening
 
@@ -261,6 +277,7 @@ src/
   types.ts          shared types: PaymentRequest, PolicyRule, PolicyDecision, AuditEntry
   policy.ts         evaluatePolicy — pure, fail-closed rule engine
   adapter.ts        PaymentAdapter interface, HttpChargeAdapter, X402Adapter (+ demo signer)
+  x402-v2.ts        x402 v2 Base64 header codec + strict schema validation
   ledger.ts         AuditLog interface + InMemoryLedger (idempotency lookup, queries)
   pg-ledger.ts      PgLedger — PostgreSQL-backed AuditLog (audit_entries table + indexes)
   server.ts         createGuardServer — POST /pay, GET /audit, GET /health
@@ -277,7 +294,7 @@ src/
 ## Limitations & roadmap to production
 
 - **Ledger persistence** — the default `InMemoryLedger` loses all audit data and idempotency keys on restart. Set `DATABASE_URL` to use `PgLedger` (PostgreSQL 16): `audit_entries` stores flat columns plus `jsonb` snapshots for `request`, `decision`, and `upstream`, and a partial unique index on `(agent_id, idempotency_key)` rejects duplicate charges with SQLSTATE 23505 (the guard turns a concurrent 23505 into an idempotent replay of the winner). Schema management is `CREATE TABLE IF NOT EXISTS` plus `ALTER TABLE … ADD COLUMN IF NOT EXISTS` inside the locked `init()` transaction — a real migration tool (e.g. `node-pg-migrate`) is still needed for schema evolution. A `pending` reservation whose process crashed mid-settlement is not automatically reaped (it keeps holding budget until reconciled).
-- **Payment rails** — two adapters ship today: `HttpChargeAdapter` (generic `POST /charge`) and `X402Adapter`, an **x402-inspired demo adapter** (header/JSON based, with a pluggable signer; the bundled signer is a demo placeholder). It has not been tested against an official x402 v2 Base64 transport or facilitator; production needs a wallet-backed signer, verified facilitator compatibility, and automatic 402 challenge negotiation. A Stripe / Agentic Commerce Protocol (ACP) adapter is next when needed — implement `PaymentAdapter` and pass it as `adapter` to `createGuardServer`.
+- **Payment rails** — two adapters ship today: `HttpChargeAdapter` (generic `POST /charge`) and `X402Adapter`, which understands the official x402 v2 Base64 transport headers (`PAYMENT-REQUIRED` / `PAYMENT-SIGNATURE` / `PAYMENT-RESPONSE`, with a strict zero-dependency codec) as well as the legacy demo `X-Payment-Required` header, with a pluggable signer (the bundled signer is a demo placeholder — no viem/ethers). It has not yet been run against a live x402 facilitator; production needs a wallet-backed signer, verified facilitator interoperability, and automatic 402 challenge negotiation. A Stripe / Agentic Commerce Protocol (ACP) adapter is next when needed — implement `PaymentAdapter` and pass it as `adapter` to `createGuardServer`.
 - **Coarse authentication** — optional shared bearer tokens (`PAY_BEARER_TOKEN`, `AUDIT_BEARER_TOKEN`) protect the endpoints; production needs per-agent API keys or mTLS and per-agent rate limits.
 - **Static rules** — rules are hard-coded in `src/index.ts`; load them from a config file or database with versioning.
 - **Window approximation** — a rolling `month` is treated as 30 days.
